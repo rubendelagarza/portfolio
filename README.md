@@ -1,6 +1,6 @@
 # Ruben de la Garza — Interactive Portfolio
 
-An interactive portfolio for a Senior Technical Consultant. Instead of describing skills, it lets visitors **do the work**: twenty-one hands-on labs with simulated terminals, admin consoles, a ticketing tool and a browser.
+An interactive portfolio for a Senior Technical Consultant. Instead of describing skills, it lets visitors **do the work**: thirty-four hands-on labs with simulated terminals, admin consoles, a ticketing tool and a browser.
 
 **Live site:** _add your GitHub Pages URL here after the first deploy_
 
@@ -53,6 +53,29 @@ Each lab drops the visitor into a broken or empty environment with 4–8 objecti
 | 20 | Fix a broken Kubernetes rollout | kubectl · manifests in git | `get`/`describe`/events/`logs --previous`, CrashLoopBackOff, CreateContainerConfigError, readiness probes, ConfigMaps and Secrets per namespace, rolling updates, `rollout status/history/undo` |
 | 21 | Kubernetes Service with no traffic | kubectl · manifests in git | Throwaway test pods, Service selectors, Endpoints, `port` vs `targetPort`, refused vs timeout, NetworkPolicy namespace selectors, `kubernetes.io/metadata.name` |
 
+### Infrastructure as Code & Operations
+
+| Lab | Title | Interface | Skills |
+|---|---|---|---|
+| 22 | Terraform drift and a broken state | bash · terraform · gh | Reading plans (drift notes, update vs replace vs destroy), deciding when code or reality is right, `state list/show/mv/rm`, `moved` blocks, `terraform import`, `force-unlock` after checking CI, saved plans (`-out` + `apply tfplan`) |
+| 23 | 2 a.m. incident: root cause and post-mortem | Metrics dashboard · change timeline · log explorer · post-mortem form | Impact start vs alert time, correlating metrics/changes/logs, red herrings, latent defect vs trigger, connection pools, certificate expiry, disk exhaustion, blameless post-mortems, corrective actions |
+
+### Identity & Access Integration
+
+| Lab | Title | Interface | Skills |
+|---|---|---|---|
+| 24 | SAML SSO is broken | Browser + SAML tracer + IdP console + SP admin | SP-initiated SSO, decoding AuthnRequest/SAMLResponse, signing-certificate rotation, Entity ID/audience and ACS/Reply URL, NameID matching, keeping signature validation and clock skew strict |
+| 25 | OpenLDAP onboarding script from the HR feed | bash · ldapsearch/ldapmodify · nano | LDAP result codes (34, 50, 49, 32), search filters, DN escaping and stable RDNs, least-privilege bind accounts with `-y`, removing leavers from groups, idempotent audited scripts |
+| 26 | SCIM 2.0 provisioning with curl | bash · curl · jq | OAuth client credentials and scopes, SCIM `/Users` filters, POST and PatchOp, matching on `externalId`, rehires, deactivate vs delete, secrets via `source .env` |
+| 27 | OIDC Authorization Code + PKCE | Flow viewer + SPA config + IdP registration | Code + PKCE for public clients, exact redirect URIs, ID token validation (signature/JWKS `kid`, iss, aud, exp, nonce), key rotation, why implicit and SPA secrets are out |
+| 28 | Joiner–mover–leaver in the directory | Directory console + HR batch + HR roster | Role templates (birthright access), movers losing old access, leavers disabled and handed over, contractor end dates, rehires by employee ID, change references |
+| 29 | Quarterly access review and SoD | Certification campaign (fictional ProcureOne, SAP-style roles) | Job-role matrix, SoD conflicts, out-of-role privileged grants, dormant privileged access, break-glass and service accounts with justification, no rubber-stamping, audit evidence |
+| 30 | SOAP integration with a legacy badge system | bash · curl · envsubst · xmllint | WSDL (operations, soapAction, targetNamespace), SOAP Faults, WS-Security UsernameToken, internal CA with `--cacert` instead of `-k`, suspend vs delete |
+| 31 | Keycloak in Docker for production | bash · docker compose · Keycloak admin console | `start` vs `start-dev`, Postgres with a healthcheck, `KC_HOSTNAME` + proxy headers behind TLS, bootstrap admin from `.env`, no published admin port, confidential client, realm role in the token |
+| 32 | IAM config pipeline in GitHub Actions | Repo editor · runs · environments · secret scanning | Validation gates with `needs`, environment secrets instead of secrets in Git, rotate-then-remove after a leak, required reviewers, rollback by re-running a good run, no hand edits in prod |
+| 33 | Cloud IAM AccessDenied from a federated CI deploy | bash · aws/az/gcloud subsets · policy evaluation panel (5 environments) | GitHub OIDC `sub` trust, SCP and bucket-policy explicit denies, KMS, Azure federated credentials and data-plane roles, GCP attribute conditions and bucket IAM, least privilege and proving the boundary |
+| 34 | Onboard a business app to SSO | Intake, decision, user story, change request (GUI) + exported design | Intake questions, SAML vs OIDC + SCIM vs "not as is" for LDAP bind, testable acceptance criteria, minimal attributes, group-based access, realistic go-live |
+
 ### AI & Automation
 
 | Lab | Title | Interface | Skills |
@@ -74,7 +97,7 @@ Each lab drops the visitor into a broken or empty environment with 4–8 objecti
 
 ```
 .
-├── index.html               Landing page (six tracks, progress badges)
+├── index.html               Landing page (eight tracks, progress badges)
 ├── about.html               CV, with links from each role to the matching labs
 ├── contact.html             Contact details
 ├── assets/
@@ -83,7 +106,8 @@ Each lab drops the visitor into a broken or empty environment with 4–8 objecti
 │   ├── lab.js               Lab engine: terminal + parser, objectives, hints, scoring, autoplay
 │   ├── gcp-common.js        Google Cloud helpers (firewall rules + evaluation)
 │   ├── linux-sim.js         Linux server simulation (filesystem, users, systemd, ufw, nginx, sqlite3, editor, browser)
-│   └── container-sim.js     Docker, Compose and kubectl simulation (YAML + Dockerfile parsers, virtual cluster)
+│   ├── container-sim.js     Docker, Compose and kubectl simulation (YAML + Dockerfile parsers, virtual cluster)
+│   └── iam-sim.js           Identity helpers: env vars/export/source/envsubst, $(...) and pipes (jq, xmllint, curl -d @-), curl parser, base64/JWT, XML formatting
 └── apps/
     ├── m365-hardening-lab/  01      ├── gcp-diagnostics/     06      ├── email-dns-lab/          11
     ├── sso-mfa-lab/         02      ├── cloud-dns-lab/       07      ├── outlook-migration-lab/  12
@@ -95,7 +119,20 @@ Each lab drops the visitor into a broken or empty environment with 4–8 objecti
                                                                      ├── docker-permissions-lab/ 18
                                                                      ├── docker-compose-lab/     19
                                                                      ├── k8s-rollout-lab/        20
-                                                                     └── k8s-service-lab/        21
+                                                                     ├── k8s-service-lab/        21
+                                                                     ├── terraform-drift-lab/    22
+                                                                     ├── incident-rca-lab/       23
+                                                                     ├── saml-sso-lab/           24
+                                                                     ├── ldap-onboarding-lab/    25
+                                                                     ├── scim-provisioning-lab/  26
+                                                                     ├── oidc-pkce-lab/          27
+                                                                     ├── jml-directory-lab/      28
+                                                                     ├── access-review-lab/      29
+                                                                     ├── soap-badge-lab/         30
+                                                                     ├── keycloak-docker-lab/    31
+                                                                     ├── gha-iam-pipeline-lab/   32
+                                                                     ├── cloud-iam-denied-lab/   33
+                                                                     └── sso-onboarding-lab/     34
 ```
 
 No build step, no backend, no npm, and no external dependencies: every page works offline from the files in this repo.
