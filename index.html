@@ -4,9 +4,9 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Ruben de la Garza — Technical Consultant Portfolio</title>
-<meta name="description" content="Interactive portfolio of Ruben de la Garza, Senior Technical Consultant: twenty-one hands-on labs covering Microsoft 365, identity, Active Directory, ITSM, Google Cloud and Azure networking, email DNS, Linux web servers, Docker and Kubernetes." />
+<meta name="description" content="Interactive portfolio of Ruben de la Garza, Senior Technical Consultant: thirty-four hands-on labs covering Microsoft 365, identity and access (SAML, OIDC, LDAP, SCIM, Keycloak, access reviews, cloud IAM), Active Directory, ITSM, Google Cloud and Azure networking, email DNS, Linux web servers, Docker, Kubernetes, Terraform and incident response." />
 <meta property="og:title" content="Ruben de la Garza — Technical Consultant Portfolio" />
-<meta property="og:description" content="Twenty-one hands-on labs: Microsoft 365, SSO/MFA, Active Directory, ITSM, Google Cloud, Azure, email DNS, mailbox migration, local AI, Linux, Cloudflare, OAuth, Docker and Kubernetes." />
+<meta property="og:description" content="Thirty-four hands-on labs: Microsoft 365, SSO/MFA, SAML, OIDC, LDAP, SCIM, SOAP, Keycloak, cloud IAM, Active Directory, ITSM, Google Cloud, Azure, email DNS, mailbox migration, local AI, Linux, Cloudflare, OAuth, Docker, Kubernetes, Terraform and incident response." />
 <link rel="stylesheet" href="assets/style.css" />
 <link rel="stylesheet" href="assets/lab.css" />
 </head>
@@ -28,8 +28,8 @@
     <div class="eyebrow">Interactive Portfolio</div>
     <h1>Don't take my CV's word for it. Do the work I do.</h1>
     <p class="lede">
-      Twenty-one hands-on labs drop you into a broken or empty environment (a Microsoft 365 tenant,
-      a domain controller, a ticket queue, cloud networks, a fresh Linux server, a Kubernetes cluster) and check whether
+      Thirty-four hands-on labs drop you into a broken or empty environment (a Microsoft 365 tenant,
+      a domain controller, a ticket queue, cloud networks, a fresh Linux server, a Kubernetes cluster, a Terraform project, a 2 a.m. incident, an LDAP directory) and check whether
       you fixed it properly. Faults are randomized and hints are there when you need them.
       Short on time? Every lab has a <strong>Watch solution</strong> button that replays the fix
       with the reasoning narrated.
@@ -210,6 +210,106 @@
         <h3>Kubernetes Service with no traffic</h3>
         <p>Pods are green but callers time out. Follow Service → Endpoints → Pods, fix the selector or targetPort, and repair the NetworkPolicy so only the frontend namespace gets in.</p>
         <div><span class="tag">Services</span><span class="tag">NetworkPolicy</span><span class="lab-progress"></span></div>
+      </a>
+    </div>
+  </div>
+</section>
+
+<section class="track" style="background:var(--surface)">
+  <div class="container">
+    <div class="section-head">
+      <div class="section-title">Infrastructure as Code &amp; Operations</div>
+      <p>Keeping Terraform honest in production, and finding the real cause after an incident.</p>
+    </div>
+    <div class="demo-grid">
+      <a class="demo-card" href="apps/terraform-drift-lab/" data-lab="terraform-drift-lab">
+        <div class="num">Lab 22 · Advanced · ~15 min</div>
+        <h3>Terraform drift and a broken state</h3>
+        <p>The plan no longer matches reality: console drift, a renamed resource that would destroy the database, or an orphaned state lock. Read the plan, then repair code and state with <code>state mv</code>, <code>import</code> and <code>force-unlock</code>.</p>
+        <div><span class="tag">Terraform</span><span class="tag">state · import</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/incident-rca-lab/" data-lab="incident-rca-lab">
+        <div class="num">Lab 23 · Intermediate · ~12 min</div>
+        <h3>2 a.m. incident: root cause and post-mortem</h3>
+        <p>Checkout latency paged on-call. Correlate metrics, the change timeline and logs, rule out the red herrings, pin the evidence and publish a blameless post-mortem with corrective actions.</p>
+        <div><span class="tag">observability</span><span class="tag">RCA · post-mortem</span><span class="lab-progress"></span></div>
+      </a>
+    </div>
+  </div>
+</section>
+
+<section class="track">
+  <div class="container">
+    <div class="section-head">
+      <div class="section-title">Identity &amp; Access Integration</div>
+      <p>The plumbing behind single sign-on, provisioning and governance: SAML and OIDC federation, LDAP and SCIM, the identity lifecycle, access reviews, legacy SOAP, running Keycloak, IAM config pipelines, cloud federation and onboarding business apps.</p>
+    </div>
+    <div class="demo-grid">
+      <a class="demo-card" href="apps/saml-sso-lab/" data-lab="saml-sso-lab">
+        <div class="num">Lab 24 · Intermediate · ~12 min</div>
+        <h3>SAML SSO is broken</h3>
+        <p>Capture and decode the AuthnRequest and the signed SAMLResponse, find the failing check (certificate rotation, audience/ACS after a move, NameID matching) and fix it on the right side, with validation still on.</p>
+        <div><span class="tag">SAML 2.0</span><span class="tag">IdP · SP</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/ldap-onboarding-lab/" data-lab="ldap-onboarding-lab">
+        <div class="num">Lab 25 · Intermediate · ~15 min</div>
+        <h3>OpenLDAP onboarding script from the HR feed</h3>
+        <p>Last night's joiner/leaver job failed. Read the LDAP result codes, search the directory, fix the Bash script (DN escaping, bind account, group removal) and rerun it idempotently.</p>
+        <div><span class="tag">OpenLDAP</span><span class="tag">Bash</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/scim-provisioning-lab/" data-lab="scim-provisioning-lab">
+        <div class="num">Lab 26 · Intermediate · ~15 min</div>
+        <h3>SCIM 2.0 provisioning with curl</h3>
+        <p>Get an OAuth client-credentials token, create new hires and deactivate a leaver through <code>/Users</code>, match by <code>externalId</code> to avoid duplicates, and keep the secret out of your shell history.</p>
+        <div><span class="tag">SCIM · OAuth</span><span class="tag">curl · jq</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/oidc-pkce-lab/" data-lab="oidc-pkce-lab">
+        <div class="num">Lab 27 · Intermediate · ~12 min</div>
+        <h3>OIDC Authorization Code + PKCE</h3>
+        <p>Step through the flow of a single-page app, find the broken step (redirect URI, rotated signing key, implicit flow) and fix it securely: code + PKCE, no client secret, full ID token validation.</p>
+        <div><span class="tag">OIDC · PKCE</span><span class="tag">JWT · JWKS</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/jml-directory-lab/" data-lab="jml-directory-lab">
+        <div class="num">Lab 28 · Beginner–Intermediate · ~12 min</div>
+        <h3>Joiner–mover–leaver in the directory</h3>
+        <p>Apply HR's weekly batch with role templates, then reconcile against the HR roster: a transfer that kept old access, a leaver nobody processed, a contractor without an end date, a rehire.</p>
+        <div><span class="tag">identity lifecycle</span><span class="tag">RBAC</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/access-review-lab/" data-lab="access-review-lab">
+        <div class="num">Lab 29 · Intermediate · ~12 min</div>
+        <h3>Quarterly access review and SoD</h3>
+        <p>Certify a procurement system's access against the job-role matrix and SoD rules. Revoke the conflict, out-of-role admin or dormant access, keep break-glass and service accounts with a justification, and export the evidence.</p>
+        <div><span class="tag">access certification</span><span class="tag">SoD</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/soap-badge-lab/" data-lab="soap-badge-lab">
+        <div class="num">Lab 30 · Intermediate · ~15 min</div>
+        <h3>SOAP integration with a legacy badge system</h3>
+        <p>A vendor upgrade broke badge provisioning. Read the WSDL, fix the SOAPAction, the WS-Security header or the namespace, trust the internal CA, then register and suspend badges with curl.</p>
+        <div><span class="tag">SOAP · WSDL</span><span class="tag">WS-Security</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/keycloak-docker-lab/" data-lab="keycloak-docker-lab">
+        <div class="num">Lab 31 · Intermediate–Advanced · ~18 min</div>
+        <h3>Keycloak in Docker for production</h3>
+        <p>Make a Keycloak Compose stack production-ready (start on Postgres, hostname and proxy headers, bootstrap admin from a secret, no published admin port), then configure the realm, client and role and log Pulse in.</p>
+        <div><span class="tag">Keycloak</span><span class="tag">Docker Compose</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/gha-iam-pipeline-lab/" data-lab="gha-iam-pipeline-lab">
+        <div class="num">Lab 32 · Intermediate–Advanced · ~15 min</div>
+        <h3>IAM config pipeline in GitHub Actions</h3>
+        <p>A realm deploy went wrong: a leaked client secret, a typo with no validation gate, or a broken prod that needs a rollback. Fix it through Git and the pipeline, then add environment secrets, scanning and a required reviewer.</p>
+        <div><span class="tag">GitHub Actions</span><span class="tag">config as code</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/cloud-iam-denied-lab/" data-lab="cloud-iam-denied-lab">
+        <div class="num">Lab 33 · Advanced · ~15 min</div>
+        <h3>Cloud IAM AccessDenied from a federated CI deploy</h3>
+        <p>An OIDC-federated deploy is denied. Find the deciding layer (SCP, trust policy, bucket policy and KMS on AWS; federated credential and data roles on Azure; attribute condition and bucket IAM on GCP) and fix it with least privilege.</p>
+        <div><span class="tag">AWS · Azure · GCP</span><span class="tag">OIDC federation</span><span class="lab-progress"></span></div>
+      </a>
+      <a class="demo-card" href="apps/sso-onboarding-lab/" data-lab="sso-onboarding-lab">
+        <div class="num">Lab 34 · Intermediate · ~15 min</div>
+        <h3>Onboard a business app to SSO</h3>
+        <p>Turn "SSO by Friday" into a design: intake questions, the right protocol for the vendor (SAML, OIDC + SCIM, or "not as is"), a user story with testable criteria, a safe change request, and an exported one-page solution design.</p>
+        <div><span class="tag">solution design</span><span class="tag">stakeholders</span><span class="lab-progress"></span></div>
       </a>
     </div>
   </div>
