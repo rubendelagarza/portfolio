@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: SCIM 2.0 provisioning with curl — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 26</div>
+    <h1>Lab: SCIM 2.0 provisioning with curl</h1>
+    <p>HR's sync to WorkTrack (a SaaS app) is down, and Monday's new hires need accounts today. Talk to the SCIM API directly: get an OAuth token, create the new hires, deactivate a leaver, and don't leave duplicates or secrets behind.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~15 min</span><span class="pill">SCIM 2.0 · OAuth client credentials · curl · jq</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> the OAuth 2.0 client-credentials grant and scopes, SCIM 2.0 <code>/Users</code> (filters, POST, PATCH with PatchOp), matching people by a stable ID (<code>externalId</code>) instead of a changeable one, deactivating instead of deleting, and keeping secrets out of the shell history.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div id="lab-terminal"></div>
+        <div id="editor-slot"></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel">
+          <h3>Ticket REQ-30418</h3>
+          <p style="font-size:14px" id="wo-text"></p>
+          <p class="muted" style="font-size:12px;margin:0">Files in <code>~/scim</code>. API base: <code>https://api.worktrack.example</code>. <code>export</code>, <code>source</code>, <code>$VAR</code> and <code>| jq</code> work in this shell.</p>
+        </div>
+        <div class="panel">
+          <h3>Objectives</h3>
+          <ol id="lab-objectives" class="obj-list"></ol>
+        </div>
+        <div class="panel">
+          <h3>WorkTrack · Users (admin view)</h3>
+          <div id="users-panel" style="font-size:12px"></div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 26 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/linux-sim.js"></script>
+<script src="../../assets/iam-sim.js"></script>
+<script>
+(function () {
+  const L = LinuxSim, I = IamSim, { CmdError } = Lab, esc = Lab.util.esc;
+  const HOME = '/home/ruben', DIR = HOME + '/scim', HOST = 'api.worktrack.example', BASE = 'https://' + HOST;
+  const CID = 'hr-sync-prod', SECRET = 'wt_cs_7Qm2vX9pLk4RtE8sZb1N';
+  const CORE = 'urn:ietf:params:scim:schemas:core:2.0:User', PATCHOP = 'urn:ietf:params:scim:api:messages:2.0:PatchOp', ERRS = 'urn:ietf:params:scim:api:messages:2.0:Error', LIST = 'urn:ietf:params:scim:api:messages:2.0:ListResponse';
+  const $ = s => document.querySelector(s);
+  document.getElementById('editor-slot').innerHTML = L.editorHtml();
+
+  const VARIANTS = [{ fault: 'scope' }, { fault: 'patch' }, { fault: 'rehire' }];
+  const HIRES = V => [
+    { ext: 'E10951', user: 'mrios@contoso.com', given: 'Mariana', family: 'Ríos' },
+    { ext: 'E10952', user: 'jtrevino@contoso.com', given: 'Jorge', family: 'Treviño' },
+    V.fault === 'rehire' ? { ext: 'E10442', user: 'amartinez@contoso.com', given: 'Ana', family: 'Martínez', rehire: true } : { ext: 'E10953', user: 'pgarza@contoso.com', given: 'Paula', family: 'Garza' }
+  ];
+  const LEAVER = { ext: 'E10218', user: 'dsantos@contoso.com' };
+  const uid = s => { const h = I.hex(s, 32).toLowerCase(); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; };
+  const deactivateJson = bad => bad
+    ? `{\n  "schemas": ["${PATCHOP}"],\n  "Operations": [\n    { "op": "Replace", "path": "active", "value": "False" }\n  ]\n}\n`
+    : `{\n  "schemas": ["${PATCHOP}"],\n  "Operations": [\n    { "op": "replace", "path": "active", "value": false }\n  ]\n}\n`;
+  const userBody = h => JSON.stringify({ schemas: [CORE], externalId: h.ext, userName: h.user, name: { givenName: h.given, familyName: h.family }, emails: [{ value: h.user, type: 'work', primary: true }], active: true });
+
+  function mkUser(ext, user, given, family, active, created) { return { id: uid(user + ext), externalId: ext, userName: user, name: { givenName: given, familyName: family }, emails: [{ value: user, type: 'work', primary: true }], active, meta: { resourceType: 'User', created: created || '2025-03-11T15:02:10Z', lastModified: created || '2026-10-02T09:14:51Z' } }; }
+
+  function createState(v) {
+    const V = VARIANTS[v]; const fs = L.baseFs('ruben');
+    fs['/etc/hostname'] = L.f('iam-ops01\n'); fs[DIR] = L.d('ruben', 'ruben');
+    fs[DIR + '/.env'] = L.f(`# WorkTrack SCIM client (HR sync). Do not paste the secret into commands or tickets.\nWT_CLIENT_ID=${CID}\nWT_CLIENT_SECRET=${SECRET}\n`, 'ruben', 'ruben', 0o600);
+    fs[DIR + '/README.md'] = L.f(`# WorkTrack SCIM 2.0 API\n\nToken:   POST ${BASE}/oauth2/token   (client credentials, HTTP Basic auth with client id/secret)\n         form fields: grant_type=client_credentials, scope (space-separated)\n         scopes: scim:read  scim:write\nUsers:   ${BASE}/scim/v2/Users   (GET with ?filter=, POST, PATCH /Users/{id})\n         Content-Type: application/scim+json, Authorization: Bearer <token>\n\nRules (IAM standard IAM-STD-07)\n- Match people by externalId (HR employee number). userName/email can change (marriage, rehire, domain move).\n- Leavers are deactivated (active=false), never deleted: license and audit history must stay.\n- Load credentials with: source ~/scim/.env   (keeps the secret out of shell history)\n\nExamples\n  curl -s -u "$WT_CLIENT_ID:$WT_CLIENT_SECRET" -d grant_type=client_credentials -d "scope=scim:read" ${BASE}/oauth2/token | jq .\n  curl -s -H "Authorization: Bearer $TOKEN" --get --data-urlencode 'filter=userName eq "someone@contoso.com"' ${BASE}/scim/v2/Users | jq .\n  curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/scim+json" -d @deactivate.json ${BASE}/scim/v2/Users/<id>\n`, 'ruben', 'ruben');
+    fs[DIR + '/new-hires.csv'] = L.f('externalId,userName,givenName,familyName,startDate\n' + HIRES(V).map(h => `${h.ext},${h.user},${h.given},${h.family},2026-12-14`).join('\n') + '\n', 'ruben', 'ruben');
+    fs[DIR + '/leavers.csv'] = L.f(`externalId,userName,lastDay\n${LEAVER.ext},${LEAVER.user},2026-12-11\n`, 'ruben', 'ruben');
+    fs[DIR + '/user-template.json'] = L.f(JSON.stringify({ schemas: [CORE], externalId: 'E00000', userName: 'first.last@contoso.com', name: { givenName: 'First', familyName: 'Last' }, emails: [{ value: 'first.last@contoso.com', type: 'work', primary: true }], active: true }, null, 2) + '\n', 'ruben', 'ruben');
+    fs[DIR + '/deactivate.json'] = L.f(deactivateJson(V.fault === 'patch'), 'ruben', 'ruben');
+    const st = { v, V, fs, cwd: HOME, env: {}, users: L.baseUsers('ruben'), services: { ssh: { installed: true, active: true, enabled: true } }, units: {}, packages: ['curl', 'jq'], ufw: { enabled: false, defaultIn: 'deny', rules: [] }, flags: {}, tokens: {}, jti: 0 };
+    st.wt = [mkUser('E10007', 'lgarcia@contoso.com', 'Laura', 'García', true), mkUser('E10101', 'rluna@contoso.com', 'Ricardo', 'Luna', true), mkUser(LEAVER.ext, LEAVER.user, 'Daniel', 'Santos', true), mkUser('E10388', 'cmendez@contoso.com', 'Carla', 'Méndez', true), mkUser('E10442', 'ana.martinez@contoso.com', 'Ana', 'Martínez', false), mkUser('E10501', 'pvillarreal@contoso.com', 'Pedro', 'Villarreal', true)];
+    if (V.fault !== 'rehire') st.wt = st.wt.filter(u => u.externalId !== 'E10442');
+    return st;
+  }
+
+  // ------------------------------------------------------------------ the API
+  const scimErr = (status, detail, scimType) => ({ status, body: Object.assign({ schemas: [ERRS], status: String(status) }, scimType ? { scimType } : {}, { detail }) });
+  function parseFilter(f) {
+    const parts = f.split(/\s+and\s+/i).map(p => { const m = p.trim().match(/^([\w.]+)\s+(eq|sw|co)\s+(?:"([^"]*)"|(true|false))$/i); if (!m) return null; return { attr: m[1], op: m[2].toLowerCase(), val: m[3] !== undefined ? m[3] : m[4] === 'true' }; });
+    if (parts.some(p => !p)) return null; return parts;
+  }
+  const getAttr = (u, a) => a.toLowerCase() === 'emails.value' ? u.emails.map(e => e.value) : a.split('.').reduce((o, k) => o && o[Object.keys(o).find(x => x.toLowerCase() === k.toLowerCase())], u);
+  const match = (u, c) => { const v = getAttr(u, c.attr); const vs = Array.isArray(v) ? v : [v]; return vs.some(x => typeof c.val === 'boolean' ? x === c.val : c.op === 'eq' ? String(x).toLowerCase() === c.val.toLowerCase() : c.op === 'sw' ? String(x).toLowerCase().startsWith(c.val.toLowerCase()) : String(x).toLowerCase().includes(c.val.toLowerCase())); };
+
+  function api(st, r) {
+    const u = new URL(r.url); const path = u.pathname.replace(/\/$/, '');
+    if (path === '/oauth2/token') {
+      if (r.method !== 'POST') return { status: 405, body: { error: 'invalid_request', error_description: 'Use POST' } };
+      const f = I.form(r.data); let id = f.client_id, sec = f.client_secret;
+      if (r.user) { const k = r.user.indexOf(':'); id = r.user.slice(0, k < 0 ? undefined : k); sec = k < 0 ? '' : r.user.slice(k + 1); }
+      if (!id) return { status: 401, body: { error: 'invalid_client', error_description: 'Client authentication failed (no client credentials). Use -u "$WT_CLIENT_ID:$WT_CLIENT_SECRET".' } };
+      if (id !== CID || sec !== SECRET) return { status: 401, body: { error: 'invalid_client', error_description: 'Client authentication failed. (Did you source ~/scim/.env? Variables are empty otherwise.)' } };
+      if (f.grant_type !== 'client_credentials') return { status: 400, body: { error: 'unsupported_grant_type', error_description: `grant_type must be client_credentials${f.grant_type ? ' (got ' + f.grant_type + ')' : ''}` } };
+      let scopes = (f.scope || '').split(/\s+/).filter(Boolean);
+      const bad = scopes.find(s => !['scim:read', 'scim:write'].includes(s)); if (bad) return { status: 400, body: { error: 'invalid_scope', error_description: `Unknown scope ${bad}. Allowed: scim:read scim:write` } };
+      if (!scopes.length) scopes = st.V.fault === 'scope' ? ['scim:read'] : ['scim:read', 'scim:write'];
+      st.jti++; const tok = I.jwt({ alg: 'RS256', typ: 'at+jwt', kid: 'wt-2026-11' }, { iss: BASE, sub: CID, aud: BASE + '/scim/v2', scope: scopes.join(' '), iat: 1765720800 + st.jti * 60, exp: 1765724400 + st.jti * 60, jti: 'at-' + st.jti });
+      st.tokens[tok] = scopes; st.flags.tokenOk = true; if (scopes.includes('scim:write')) st.flags.tokenWrite = true;
+      return { status: 200, body: { access_token: tok, token_type: 'Bearer', expires_in: 3600, scope: scopes.join(' ') }, ctype: 'application/json' };
+    }
+    if (!path.startsWith('/scim/v2')) return { status: 404, body: { error: 'not_found' }, ctype: 'application/json' };
+    const auth = r.headers.authorization || ''; const tok = auth.replace(/^Bearer\s+/i, '');
+    if (!/^Bearer\s+\S/i.test(auth)) return scimErr(401, auth ? 'Authorization must be: Bearer <access_token>' : 'Missing Authorization header. Get a token first and send -H "Authorization: Bearer $TOKEN" (is $TOKEN empty?).');
+    const scopes = st.tokens[tok]; if (!scopes) return scimErr(401, 'Invalid or expired access token.');
+    const write = r.method !== 'GET';
+    if (write && !scopes.includes('scim:write')) return scimErr(403, `The access token does not grant scim:write (granted: ${scopes.join(' ')}). Request the scope explicitly.`, 'insufficient_scope');
+    const m = path.match(/^\/scim\/v2\/Users(?:\/([\w-]+))?$/);
+    if (!m) return scimErr(404, `Resource ${path} not found. This tenant supports /scim/v2/Users.`);
+    const id = m[1]; const user = id && st.wt.find(x => x.id === id);
+    if (id && !user) return scimErr(404, `User ${id} not found.`);
+    const body = () => { try { return JSON.parse(r.data || ''); } catch (e) { return undefined; } };
+    if (r.method === 'GET') {
+      if (user) return { status: 200, body: user };
+      let list = st.wt; const f = u.searchParams.get('filter');
+      if (f) { const c = parseFilter(f); if (!c) return scimErr(400, `Unsupported filter: ${f}. Use attr eq "value" (userName, externalId, emails.value, active).`, 'invalidFilter'); list = list.filter(x => c.every(cc => match(x, cc))); st.flags.filtered = true; if (c.some(cc => cc.attr.toLowerCase() === 'externalid')) st.flags.extSearch = true; if (allDone(st)) st.flags.verified = true; }
+      return { status: 200, body: { schemas: [LIST], totalResults: list.length, startIndex: 1, itemsPerPage: list.length, Resources: list } };
+    }
+    if (!/json/.test(r.headers['content-type'] || '')) return scimErr(415, 'Content-Type must be application/scim+json.');
+    if (r.method === 'POST' && !id) {
+      const b = body(); if (b === undefined) return scimErr(400, 'Request body is not valid JSON.', 'invalidSyntax');
+      if (!Array.isArray(b.schemas) || !b.schemas.includes(CORE)) return scimErr(400, `schemas must include ${CORE}.`, 'invalidSyntax');
+      if (!b.userName) return scimErr(400, 'userName is required.', 'invalidValue');
+      if (st.wt.some(x => x.userName.toLowerCase() === String(b.userName).toLowerCase())) return scimErr(409, `userName ${b.userName} is already in use.`, 'uniqueness');
+      const nu = mkUser(b.externalId || null, b.userName, (b.name || {}).givenName || '', (b.name || {}).familyName || '', b.active !== false, '2026-12-13T19:' + String(10 + st.wt.length).padStart(2, '0') + ':00Z');
+      nu.id = uid(b.userName + 'new' + st.wt.length); if (!b.emails) nu.emails = []; st.wt.push(nu);
+      return { status: 201, body: nu, location: `${BASE}/scim/v2/Users/${nu.id}` };
+    }
+    if (r.method === 'POST') return scimErr(405, 'POST is only allowed on /Users. To change a user, PATCH /Users/{id}.');
+    if (r.method === 'PATCH') {
+      if (!user) return scimErr(405, 'PATCH needs a user id: /scim/v2/Users/{id}.');
+      const b = body(); if (b === undefined) return scimErr(400, 'Request body is not valid JSON.', 'invalidSyntax');
+      if (!Array.isArray(b.schemas) || !b.schemas.includes(PATCHOP)) return scimErr(400, `schemas must be ["${PATCHOP}"].`, 'invalidSyntax');
+      if (!Array.isArray(b.Operations) || !b.Operations.length) return scimErr(400, 'Operations must be a non-empty array.', 'invalidSyntax');
+      const next = JSON.parse(JSON.stringify(user));
+      for (const op of b.Operations) {
+        const o = String(op.op || '').toLowerCase(); if (!['add', 'replace', 'remove'].includes(o)) return scimErr(400, `Unsupported op "${op.op}". Use add, replace or remove.`, 'invalidSyntax');
+        const sets = op.path ? { [op.path]: op.value } : op.value; if (!sets || typeof sets !== 'object') return scimErr(400, 'Operation without path needs an object value.', 'invalidSyntax');
+        for (const [k, val] of Object.entries(sets)) {
+          const key = k.toLowerCase();
+          if (key === 'active') { if (typeof val !== 'boolean') return scimErr(400, `Attribute 'active' must be a boolean (true/false without quotes), got ${JSON.stringify(val)}.`, 'invalidValue'); next.active = val; }
+          else if (key === 'username') { if (st.wt.some(x => x.id !== user.id && x.userName.toLowerCase() === String(val).toLowerCase())) return scimErr(409, `userName ${val} is already in use.`, 'uniqueness'); next.userName = val; }
+          else if (key === 'name.givenname') next.name.givenName = val; else if (key === 'name.familyname') next.name.familyName = val;
+          else if (key === 'emails' || key === 'emails[type eq "work"].value') next.emails = Array.isArray(val) ? val : [{ value: val, type: 'work', primary: true }];
+          else if (key === 'externalid') next.externalId = val;
+          else return scimErr(400, `Attribute ${k} is not supported by this tenant (supported: active, userName, name.givenName, name.familyName, emails, externalId).`, 'invalidPath');
+        }
+      }
+      next.meta.lastModified = '2026-12-13T19:30:00Z'; Object.assign(user, next);
+      return { status: 200, body: user };
+    }
+    if (r.method === 'PUT') return scimErr(501, 'PUT is not supported by this tenant. Use PATCH with a PatchOp.');
+    if (r.method === 'DELETE') { if (!user) return scimErr(405, 'DELETE needs a user id.'); st.wt = st.wt.filter(x => x !== user); st.flags.deleted = user.externalId; return { status: 204, body: null }; }
+    return scimErr(405, `Method ${r.method} not allowed.`);
+  }
+
+  function curl(st, toks0) {
+    const toks = toks0.slice();
+    const r = I.parseCurl(toks, p => { const n = st.fs[L.norm(p, st.cwd, HOME)]; if (!n || n.t !== 'f') throw CmdError(`Warning: Couldn't read data from file "${p}", this makes an empty POST.`); return n.c; });
+    let u; try { u = new URL(r.url); } catch (e) { throw CmdError('curl: (3) URL rejected: Malformed input to a URL function'); }
+    if (u.hostname !== HOST) return { text: `curl: (6) Could not resolve host: ${u.hostname}`, cls: 'err' };
+    if (u.protocol !== 'https:') return { text: 'curl: (52) Empty reply from server (the API only listens on https)', cls: 'err' };
+    const res = api(st, r);
+    const statusTxt = { 200: 'OK', 201: 'Created', 204: 'No Content', 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 409: 'Conflict', 415: 'Unsupported Media Type', 501: 'Not Implemented' }[res.status];
+    const bodyTxt = res.body === null ? '' : JSON.stringify(res.body);
+    const head = `HTTP/2 ${res.status}\ncontent-type: ${res.ctype || 'application/scim+json'}${res.location ? '\nlocation: ' + res.location : ''}\ndate: Sun, 13 Dec 2026 19:12:04 GMT\n\n`;
+    return { text: (r.include ? head : '') + bodyTxt, cls: res.status >= 400 && !r.include ? undefined : undefined, _status: statusTxt };
+  }
+
+  // ------------------------------------------------------------------ checks
+  const byExt = (st, ext) => st.wt.filter(u => u.externalId === ext);
+  function hiresOk(st) {
+    for (const h of HIRES(st.V)) {
+      const us = byExt(st, h.ext); const named = st.wt.filter(u => u.userName.toLowerCase() === h.user.toLowerCase());
+      if (us.length > 1) return `${h.given} ${h.family} (${h.ext}) now has ${us.length} accounts: a duplicate.${h.rehire ? ' She already had an (inactive) account from her first time at Contoso.' : ''}`;
+      if (!us.length) return named.length ? `${h.user} exists but without externalId ${h.ext}.` : `${h.given} ${h.family} (${h.ext}) has no account yet.`;
+      const u = us[0]; if (u.userName.toLowerCase() !== h.user.toLowerCase()) return `${h.ext} exists, but its userName is ${u.userName} instead of ${h.user}.`;
+      if (!u.active) return `${h.user} exists but is not active.`;
+    }
+    return true;
+  }
+  function leaverOk(st) {
+    if (st.flags.deleted === LEAVER.ext) return 'dsantos was DELETED: license and audit history are gone (the standard says deactivate). Reset to try again.';
+    const u = byExt(st, LEAVER.ext)[0]; if (!u) return 'The leaver is missing.'; if (u.active) return 'dsantos@contoso.com is still active.'; return true;
+  }
+  function allDone(st) { return hiresOk(st) === true && leaverOk(st) === true; }
+  function render(st) {
+    $('#users-panel').innerHTML = `<table class="mini" style="width:100%;font-size:12px"><tr><th align="left">userName</th><th align="left">externalId</th><th>active</th></tr>` + st.wt.map(u => `<tr><td>${esc(u.userName)}</td><td>${esc(u.externalId || '—')}</td><td align="center">${u.active ? '<span class="ok-t">●</span>' : '<span class="muted">○</span>'}</td></tr>`).join('') + '</table>';
+  }
+
+  const cfg = { user: 'ruben', home: HOME, host: 'iam-ops01', ip: '10.0.0.8', adminIp: '10.0.0.2', curl: (st, toks) => curl(st, toks), extra: lab => I.shell(lab, { home: HOME, user: 'ruben', onRaw: (st, line) => { if (line.includes(SECRET)) st.flags.secretTyped = true; } }) };
+  const penalties = st => [st.flags.secretTyped && 'the client secret typed into a command'].filter(Boolean);
+  const T = (st, extra) => `curl -s -H "Authorization: Bearer $TOKEN"${extra || ''}`;
+
+  let lab;
+  lab = Lab({
+    id: 'scim-provisioning-lab', dialect: 'bash', variants: 3, termTitle: 'ruben@iam-ops01 — ~/scim',
+    prompt: st => `ruben@iam-ops01:${st.cwd === HOME ? '~' : st.cwd.replace(HOME, '~')}$ `,
+    banner: 'Ubuntu 24.04.1 LTS · curl 8.5.0 · jq 1.7.1\n\nType "help" for the commands. Start with: cd ~/scim && cat README.md\n',
+    createState, commands: lab => L.commands(lab, cfg), render,
+    onReset: () => { document.getElementById('ed-panel').hidden = true; $('#wo-text').innerHTML = '"The HR → WorkTrack sync job is broken until Tuesday. Please create Monday\'s three new hires (<code>new-hires.csv</code>) and deactivate Friday\'s leaver (<code>leavers.csv</code>) through the SCIM API." (HR systems)'; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Get an access token with <code>scim:write</code> through the client-credentials grant, loading the secret from <code>~/scim/.env</code> (never type it).',
+        check: st => st.flags.tokenWrite || (st.flags.tokenOk ? 'You have a token, but it can\'t write: look at its scope.' : 'Get a token from /oauth2/token.'),
+        hints: ['<code>source ~/scim/.env</code> puts the client id and secret into variables, so they never appear in a command (or the shell history).', 'POST to /oauth2/token with HTTP Basic auth (<code>-u "$WT_CLIENT_ID:$WT_CLIENT_SECRET"</code>) and <code>grant_type=client_credentials</code>. Check the <code>scope</code> in the answer.', `<code>export TOKEN=$(curl -s -u "$WT_CLIENT_ID:$WT_CLIENT_SECRET" -d grant_type=client_credentials -d "scope=scim:read scim:write" ${BASE}/oauth2/token | jq -r .access_token)</code>`] },
+      { text: 'Provision the new hires: each employee exists <b>exactly once</b>, active, with the right <code>externalId</code> and <code>userName</code>.',
+        check: st => hiresOk(st),
+        hints: ['Search before you create: <code>--get --data-urlencode \'filter=externalId eq "E10951"\'</code>. The README says to match by externalId.', st => st.V.fault === 'rehire' ? 'One "new hire" already has an account under her employee number (inactive, old email). Reactivate and update it with PATCH instead of creating a second one.' : 'POST a SCIM User (schemas, externalId, userName, name, emails, active) with <code>Content-Type: application/scim+json</code>. user-template.json has the shape.', st => st.V.fault === 'rehire' ? `For E10442: <code>${T(st)} -H "Content-Type: application/scim+json" -X PATCH -d '{"schemas":["${PATCHOP}"],"Operations":[{"op":"replace","value":{"active":true,"userName":"amartinez@contoso.com"}}]}' ${BASE}/scim/v2/Users/${uid('ana.martinez@contoso.comE10442')}</code>. POST the other two.` : `<code>${T(st)} -H "Content-Type: application/scim+json" -d '${esc(userBody(HIRES(st.V)[0]))}' ${BASE}/scim/v2/Users</code>, then the same for the other two.`] },
+      { text: 'Deactivate the leaver (<code>active: false</code>). Don\'t delete the account.',
+        check: st => leaverOk(st),
+        hints: ['Find the leaver\'s id with a filter on externalId, then PATCH /Users/{id}.', st => st.V.fault === 'patch' ? '<code>deactivate.json</code> is rejected: read the error. SCIM booleans are JSON <code>false</code>, not the string <code>"False"</code>.' : 'A PatchOp body: <code>{"schemas":["…PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]}</code> (deactivate.json).', st => `<code>${T(st)} -H "Content-Type: application/scim+json" -X PATCH -d @deactivate.json ${BASE}/scim/v2/Users/${uid(LEAVER.user + LEAVER.ext)}</code>${st.V.fault === 'patch' ? ' after fixing the value to <code>false</code> in nano.' : ''}`] },
+      { text: 'Verify through the API: a filtered search shows the final state.',
+        check: st => (allDone(st) && st.flags.verified) || (allDone(st) ? 'Now prove it: a filtered GET (for example filter=active eq false, or by externalId).' : 'Finish the changes first.'),
+        hints: ['The admin panel is a convenience; the API answer is the evidence.', 'Any filtered GET on /Users after the changes counts.', st => `<code>${T(st)} --get --data-urlencode 'filter=externalId eq "${LEAVER.ext}"' ${BASE}/scim/v2/Users | jq '.Resources[0].active'</code>`] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ cmd: 'cd ~/scim' }, { cmd: 'cat README.md', note: 'Match by externalId, deactivate (never delete), and load the secret from .env.' }, { cmd: 'cat new-hires.csv leavers.csv' }, { cmd: 'source .env', note: 'The client id and secret are now variables: they never appear in a command.' }];
+      const tok = scope => `export TOKEN=$(curl -s -u "$WT_CLIENT_ID:$WT_CLIENT_SECRET" -d grant_type=client_credentials${scope ? ' -d "scope=scim:read scim:write"' : ''} ${BASE}/oauth2/token | jq -r .access_token)`;
+      const find = ext => `${T(st)} --get --data-urlencode 'filter=externalId eq "${ext}"' ${BASE}/scim/v2/Users | jq .totalResults`;
+      const post = h => `${T(st)} -H "Content-Type: application/scim+json" -d '${userBody(h)}' ${BASE}/scim/v2/Users | jq .id`;
+      const hires = HIRES(V);
+      if (V.fault === 'scope') {
+        s.push({ cmd: tok(false), note: 'Token without asking for a scope.' }, { cmd: find(hires[0].ext), note: 'Reading works, so the token is valid.' });
+        s.push({ cmd: `${T(st)} -H "Content-Type: application/scim+json" -d '${userBody(hires[0])}' ${BASE}/scim/v2/Users | jq .`, note: '403 insufficient_scope: without an explicit scope this client only gets scim:read.' });
+        s.push({ cmd: tok(true), note: 'Ask for both scopes explicitly.' });
+      } else s.push({ cmd: tok(true), note: 'Client-credentials token with read and write scopes.' });
+      for (const h of hires) {
+        s.push({ cmd: find(h.ext), note: h.rehire ? 'E10442 already exists: Ana worked here before. Her old account is inactive with her old email.' : `0 results for ${h.ext}: safe to create.` });
+        if (h.rehire) s.push({ cmd: `${T(st)} -H "Content-Type: application/scim+json" -X PATCH -d '{"schemas":["${PATCHOP}"],"Operations":[{"op":"replace","value":{"active":true,"userName":"amartinez@contoso.com"}}]}' ${BASE}/scim/v2/Users/${uid('ana.martinez@contoso.comE10442')} | jq .userName`, note: 'Reactivate the existing account and update its userName, instead of creating a duplicate.' });
+        else s.push({ cmd: post(h) });
+      }
+      const lid = uid(LEAVER.user + LEAVER.ext);
+      s.push({ cmd: `${T(st)} --get --data-urlencode 'filter=externalId eq "${LEAVER.ext}"' ${BASE}/scim/v2/Users | jq -r '.Resources[0].id'`, note: 'The leaver\'s id.' });
+      const patch = `${T(st)} -H "Content-Type: application/scim+json" -X PATCH -d @deactivate.json ${BASE}/scim/v2/Users/${lid}`;
+      if (V.fault === 'patch') {
+        s.push({ cmd: patch, note: '400 invalidValue: active must be a JSON boolean, not the string "False".' });
+        s.push({ cmd: 'nano deactivate.json' }, { run: api => api.fill('#ed-text', deactivateJson(false), { instant: true }) }, { run: api => api.click('#ed-save') });
+      }
+      s.push({ cmd: patch + ' | jq .active', note: 'false: deactivated, history kept.' });
+      s.push({ cmd: `${T(st)} --get --data-urlencode 'filter=active eq false' ${BASE}/scim/v2/Users | jq -r '.Resources[].userName'`, note: 'Verified through the API.' });
+      return s;
+    },
+    debrief: [
+      { title: 'Client credentials and scopes', text: 'Machine-to-machine access uses the client-credentials grant. Request the scopes you need; servers often grant a narrow default (here, read-only), and a 403 <code>insufficient_scope</code> tells you which one is missing.' },
+      { title: 'Secrets stay out of history', text: '<code>source .env</code> + <code>"$VAR"</code> keeps the secret out of shell history, screen shares and tickets. A secret typed into a command should be rotated.' },
+      { title: 'Match on a stable identifier', text: 'Emails change (rehires, name changes, domain moves). Matching on userName creates duplicate people; <code>externalId</code> (the HR employee number) doesn\'t change.' },
+      { title: 'PatchOp details matter', text: 'A SCIM PATCH needs the PatchOp schema and typed values: <code>"value": false</code>, not <code>"False"</code>. Read the <code>scimType</code> and <code>detail</code> of a 400.' },
+      { title: 'Deactivate, don\'t delete', text: 'Deactivation removes access immediately and keeps licenses, ownership and audit history. Deletion is a separate, later decision.' },
+      { title: 'Search, then write; verify through the API', text: 'Every create starts with a filtered GET, which also makes the run idempotent. The API answer is your evidence, not the admin UI.' }
+    ]
+  });
+  L.attachEditor(lab);
+})();
+</script>
+</body>
+</html>

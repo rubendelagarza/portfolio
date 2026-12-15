@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: OpenLDAP onboarding script from the HR feed — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 25</div>
+    <h1>Lab: OpenLDAP onboarding script from the HR feed</h1>
+    <p><code>onboard.sh</code> reads HR's daily CSV and creates or disables people in OpenLDAP. Last night's run went wrong. Find out what happened with the logs and <code>ldapsearch</code>, fix the script, and rerun it safely.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~15 min</span><span class="pill">OpenLDAP · ldapsearch/ldapmodify · Bash</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> reading LDAP result codes (34 invalid DN syntax, 50 insufficient access, 49 invalid credentials), searching a DIT with filters, DN escaping and stable RDNs, least-privilege bind accounts with password files, and joiner/leaver scripts that are idempotent and remove access completely.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div id="lab-terminal"></div>
+        <div id="editor-slot"></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel">
+          <h3 id="wo-title">Ticket</h3>
+          <p style="font-size:14px" id="wo-text"></p>
+          <p class="muted" style="font-size:12px;margin:0">Script and feed in <code>~/iam</code>. Logs in <code>/var/log/onboard/</code>. Directory <code>dc=contoso,dc=com</code> on <code>ldap://localhost</code>. LDIF changes: <code>ldapmodify -f FILE</code>.</p>
+        </div>
+        <div class="panel">
+          <h3>Objectives</h3>
+          <ol id="lab-objectives" class="obj-list"></ol>
+        </div>
+        <div class="panel">
+          <h3>Directory · dc=contoso,dc=com</h3>
+          <div id="dit-panel" style="font-size:12px"></div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 25 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script type="text/plain" id="tpl-onboard">#!/usr/bin/env bash
+# onboard.sh — apply the HR joiner/leaver feed to OpenLDAP
+# usage: ./onboard.sh hr/2026-12-14.csv      (cron: 02:00 daily, output in /var/log/onboard/cron.log)
+set -euo pipefail
+
+CSV="${1:?usage: onboard.sh FILE.csv}"
+LDAP_URI="ldap://localhost"
+BASE="dc=contoso,dc=com"
+BIND_DN="@@BIND_DN@@"
+BIND_PW_FILE="@@BIND_PW@@"
+AUDIT="/var/log/onboard/audit.log"
+
+ldap()  { "$@" -x -H "$LDAP_URI" -D "$BIND_DN" -y "$BIND_PW_FILE"; }
+audit() { echo "$(date -u +%FT%TZ) $*" >> "$AUDIT"; }
+
+exists() {
+  ldapsearch -x -LLL -H "$LDAP_URI" -b "ou=people,$BASE" "(uid=$1)" dn | grep -q '^dn:'
+}
+
+next_uid() {
+  echo $(( $(ldapsearch -x -LLL -H "$LDAP_URI" -b "ou=people,$BASE" uidNumber | awk '/^uidNumber:/{print $2}' | sort -n | tail -1) + 1 ))
+}
+
+remove_from_groups() {
+  for g in $(ldapsearch -x -LLL -H "$LDAP_URI" -b "ou=groups,$BASE" "(memberUid=$1)" cn | awk '/^cn:/{print $2}'); do
+    printf 'dn: cn=%s,ou=groups,%s\nchangetype: modify\ndelete: memberUid\nmemberUid: %s\n' "$g" "$BASE" "$1" | ldap ldapmodify
+    audit "LEAVE $1 removed from $g"
+  done
+}
+
+join() {
+  local uid="$1" display="$2" given="$3" sn="$4" mail="$5" groups="$6"
+  if exists "$uid"; then audit "JOIN $uid exists, skipped"; echo "[join]  $uid: exists, skipping"; return; fi
+  local dn="@@DN@@"
+  ldap ldapadd <<EOF
+dn: $dn
+objectClass: inetOrgPerson
+objectClass: posixAccount
+objectClass: shadowAccount
+uid: $uid
+cn: $display
+givenName: $given
+sn: $sn
+mail: $mail
+uidNumber: $(next_uid)
+gidNumber: 5000
+homeDirectory: /home/$uid
+loginShell: /bin/bash
+EOF
+  for g in ${groups//,/ }; do
+    printf 'dn: cn=%s,ou=groups,%s\nchangetype: modify\nadd: memberUid\nmemberUid: %s\n' "$g" "$BASE" "$uid" | ldap ldapmodify
+  done
+  audit "JOIN $uid created ($dn) groups=$groups"; echo "[join]  $uid: created"
+}
+
+leave() {
+  local uid="$1" dn="uid=$1,ou=people,$BASE"
+  ldap ldapmodify <<EOF
+dn: $dn
+changetype: modify
+replace: loginShell
+loginShell: /usr/sbin/nologin
+-
+replace: shadowExpire
+shadowExpire: 1
+EOF
+@@LEAVE_GROUPS@@  audit "LEAVE $uid disabled"; echo "[leave] $uid: disabled"
+}
+
+while IFS=';' read -r action uid display given sn mail groups; do
+  case "$action" in
+    join)  join "$uid" "$display" "$given" "$sn" "$mail" "$groups" ;;
+    leave) leave "$uid" ;;
+    action|"") ;;
+    *) echo "unknown action: $action" >&2; exit 1 ;;
+  esac
+done < "$CSV"
+</script>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/linux-sim.js"></script>
+<script src="../../assets/iam-sim.js"></script>
+<script>
+(function () {
+  const L = LinuxSim, I = IamSim, { CmdError } = Lab, esc = Lab.util.esc;
+  const HOME = '/home/ruben', DIR = HOME + '/iam', BASE = 'dc=contoso,dc=com', FEED = DIR + '/hr/2026-12-14.csv';
+  const SVC = 'cn=svc-onboard,ou=service,' + BASE, RO = 'cn=readonly,ou=service,' + BASE, ADMIN = 'cn=admin,' + BASE;
+  const PW = { [SVC]: 'Wq7pL2v-onb-2026', [RO]: 'ro-Read0nly-2025', [ADMIN]: 'n0t-y0urs' };
+  const $ = s => document.querySelector(s);
+  document.getElementById('editor-slot').innerHTML = L.editorHtml();
+  const TPL = document.getElementById('tpl-onboard').textContent;
+
+  const VARIANTS = [{ fault: 'dn' }, { fault: 'bind' }, { fault: 'groups' }];
+  const ROWS = [
+    { action: 'join', uid: 'mrios', display: 'Mariana Ríos', given: 'Mariana', sn: 'Ríos', mail: 'mrios@contoso.com', groups: 'staff,sales' },
+    { action: 'join', uid: 'jtrevino', display: 'Treviño, Jorge', given: 'Jorge', sn: 'Treviño', mail: 'jtrevino@contoso.com', groups: 'staff,finance' },
+    { action: 'join', uid: 'pgarza', display: 'Paula Garza', given: 'Paula', sn: 'Garza', mail: 'pgarza@contoso.com', groups: 'staff,vpn-users' },
+    { action: 'leave', uid: 'dsantos' }
+  ];
+  const CALL = '  remove_from_groups "$uid"\n';
+  function script(V, fixed) {
+    const bad = !fixed;
+    return TPL.replace('@@BIND_DN@@', bad && V.fault === 'bind' ? RO : SVC).replace('@@BIND_PW@@', bad && V.fault === 'bind' ? '/etc/onboard/readonly.pw' : '/etc/onboard/svc-onboard.pw')
+      .replace('@@DN@@', bad && V.fault === 'dn' ? 'cn=$display,ou=people,$BASE' : 'uid=$uid,ou=people,$BASE')
+      .replace('@@LEAVE_GROUPS@@', bad && V.fault === 'groups' ? '' : CALL);
+  }
+
+  // ------------------------------------------------------------------ directory
+  const lc = s => String(s).toLowerCase();
+  function parseDn(dn) {
+    const rdns = []; let cur = '', esc2 = false;
+    for (const c of dn) { if (esc2) { cur += '\\' + c; esc2 = false; continue; } if (c === '\\') { esc2 = true; continue; } if (c === ',') { rdns.push(cur); cur = ''; continue; } cur += c; }
+    rdns.push(cur);
+    const out = rdns.map(r => { const m = r.trim().match(/^([A-Za-z][\w-]*)=(.+)$/s); return m ? [m[1], m[2].trim()] : null; });
+    return out.some(x => !x) ? null : out;
+  }
+  const normDn = dn => { const p = parseDn(dn); return p ? p.map(([a, v]) => lc(a) + '=' + lc(v.replace(/\\(.)/g, '$1'))).join(',') : null; };
+  const parentOf = dn => { const p = parseDn(dn); return p && p.length > 1 ? normDn(p.slice(1).map(x => x.join('=')).join(',')) : ''; };
+  function E(st, dn) { return st.dit[normDn(dn)]; }
+  function add(st, dn, attrs) { st.dit[normDn(dn)] = { dn, attrs }; }
+  const person = (uid, given, sn, mail, num, groups, extra) => [`uid=${uid},ou=people,${BASE}`, Object.assign({ objectClass: ['inetOrgPerson', 'posixAccount', 'shadowAccount'], uid: [uid], cn: [`${given} ${sn}`], givenName: [given], sn: [sn], mail: [mail], uidNumber: [String(num)], gidNumber: ['5000'], homeDirectory: ['/home/' + uid], loginShell: ['/bin/bash'] }, extra || {})];
+
+  function createState(v) {
+    const V = VARIANTS[v]; const fs = L.baseFs('ruben');
+    fs['/etc/hostname'] = L.f('ldap01\n'); fs[DIR] = L.d('ruben', 'ruben'); fs[DIR + '/hr'] = L.d('ruben', 'ruben');
+    fs[DIR + '/onboard.sh'] = L.f(script(V, false), 'ruben', 'ruben', 0o755);
+    fs[FEED] = L.f('action;uid;display;given;sn;mail;groups\n' + ROWS.map(r => r.action === 'join' ? `join;${r.uid};${r.display};${r.given};${r.sn};${r.mail};${r.groups}` : `leave;${r.uid};;;;;`).join('\n') + '\n', 'ruben', 'ruben');
+    fs[DIR + '/README.md'] = L.f(`# IAM onboarding\n\nonboard.sh applies HR's feed (hr/YYYY-MM-DD.csv) to OpenLDAP. Cron runs it at 02:00.\nBind account for writes: ${SVC} (password file /etc/onboard/svc-onboard.pw, readable only by the onboard group).\n${RO} is for read-only integrations (VPN, wiki).\nNever put passwords in scripts or on the command line (-w); use -y FILE.\nThe script is meant to be idempotent: rerunning a feed must not create duplicates.\nNote: ldapsearch prints non-ASCII values base64-encoded (attr:: ...), e.g. names with accents.\n`, 'ruben', 'ruben');
+    fs['/etc/onboard'] = L.d('root', 'onboard', 0o750);
+    fs['/etc/onboard/svc-onboard.pw'] = L.f(PW[SVC], 'root', 'onboard', 0o640); fs['/etc/onboard/readonly.pw'] = L.f(PW[RO], 'root', 'onboard', 0o640);
+    fs['/var/log/onboard'] = L.d('ruben', 'onboard');
+    const users = L.baseUsers('ruben'); users.ruben.groups.push('onboard');
+    const st = { v, V, fs, cwd: HOME, env: {}, users, services: { ssh: { installed: true, active: true, enabled: true }, slapd: { installed: true, active: true, enabled: true } }, units: {}, packages: ['slapd', 'ldap-utils'], ufw: { enabled: false, defaultIn: 'deny', rules: [] }, flags: {}, dit: {}, nextUid: 10006 };
+    add(st, BASE, { objectClass: ['top', 'dcObject', 'organization'], dc: ['contoso'], o: ['Contoso'] });
+    add(st, ADMIN, { objectClass: ['organizationalRole', 'simpleSecurityObject'], cn: ['admin'] });
+    ['people', 'groups', 'service'].forEach(o => add(st, `ou=${o},${BASE}`, { objectClass: ['organizationalUnit'], ou: [o] }));
+    add(st, SVC, { objectClass: ['organizationalRole', 'simpleSecurityObject'], cn: ['svc-onboard'], description: ['Writes people and group membership for onboard.sh'] });
+    add(st, RO, { objectClass: ['organizationalRole', 'simpleSecurityObject'], cn: ['readonly'], description: ['Read-only bind for integrations'] });
+    [['lgarcia', 'Laura', 'García', 10001], ['rluna', 'Ricardo', 'Luna', 10002], ['dsantos', 'Daniel', 'Santos', 10003], ['cmendez', 'Carla', 'Méndez', 10004], ['pvillarreal', 'Pedro', 'Villarreal', 10005]].forEach(([u, g, s, n]) => add(st, ...person(u, g, s, `${u}@contoso.com`, n)));
+    const grp = (cn, gid, members) => add(st, `cn=${cn},ou=groups,${BASE}`, { objectClass: ['posixGroup'], cn: [cn], gidNumber: [String(gid)], memberUid: members.slice() });
+    grp('staff', 5000, ['lgarcia', 'rluna', 'dsantos', 'cmendez', 'pvillarreal']); grp('finance', 5010, ['lgarcia', 'dsantos']); grp('sales', 5020, ['rluna', 'pvillarreal']); grp('vpn-users', 5030, ['lgarcia', 'dsantos', 'cmendez']);
+    // last night's run
+    let audit = '', cron = '2026-12-14T02:00:01Z onboard.sh hr/2026-12-14.csv\n';
+    const log = (t, m) => { audit += `2026-12-14T02:00:${t}Z ${m}\n`; };
+    if (V.fault === 'dn') {
+      applyJoin(st, ROWS[0], `uid=mrios,ou=people,${BASE}`.replace('uid=mrios', 'cn=Mariana Ríos')); log('02', `JOIN mrios created (cn=Mariana Ríos,ou=people,${BASE}) groups=staff,sales`);
+      cron += '[join]  mrios: created\nldapadd: invalid DN 34 (Invalid DN syntax)\n\tadditional info: invalid DN\n2026-12-14T02:00:03Z onboard.sh exited with status 34\n';
+    } else if (V.fault === 'bind') {
+      cron += 'ldap_add: Insufficient access (50)\n\tadditional info: no write access to parent\nadding new entry "uid=mrios,ou=people,dc=contoso,dc=com"\n2026-12-14T02:00:01Z onboard.sh exited with status 50\n';
+    } else {
+      ROWS.slice(0, 3).forEach((r, i) => { applyJoin(st, r, `uid=${r.uid},ou=people,${BASE}`); log('0' + (2 + i), `JOIN ${r.uid} created (uid=${r.uid},ou=people,${BASE}) groups=${r.groups}`); cron += `[join]  ${r.uid}: created\n`; });
+      applyLeave(st, 'dsantos', false); log('06', 'LEAVE dsantos disabled'); cron += '[leave] dsantos: disabled\n2026-12-14T02:00:06Z onboard.sh exited with status 0\n';
+    }
+    fs['/var/log/onboard/audit.log'] = L.f(`2026-12-13T02:00:02Z JOIN cmendez exists, skipped\n${audit}`, 'ruben', 'onboard');
+    fs['/var/log/onboard/cron.log'] = L.f(cron, 'ruben', 'onboard');
+    st.baseline = JSON.parse(JSON.stringify(st.dit));
+    return st;
+  }
+  function applyJoin(st, r, dn) {
+    const [, attrs] = person(r.uid, r.given, r.sn, r.mail, st.nextUid++); attrs.cn = [r.display]; add(st, dn, attrs);
+    r.groups.split(',').forEach(g => { const e = E(st, `cn=${g},ou=groups,${BASE}`); if (e && !e.attrs.memberUid.includes(r.uid)) e.attrs.memberUid.push(r.uid); });
+  }
+  function applyLeave(st, uid, groups) {
+    const e = E(st, `uid=${uid},ou=people,${BASE}`); e.attrs.loginShell = ['/usr/sbin/nologin']; e.attrs.shadowExpire = ['1'];
+    const removed = [];
+    if (groups) Object.values(st.dit).forEach(g => { if (g.attrs.memberUid && g.attrs.memberUid.includes(uid)) { g.attrs.memberUid = g.attrs.memberUid.filter(x => x !== uid); removed.push(g.attrs.cn[0]); } });
+    return removed;
+  }
+
+  // ------------------------------------------------------------------ filters & output
+  function parseFilter(f) {
+    let i = 0; f = f.trim(); if (!f.startsWith('(')) f = '(' + f + ')';
+    function node() {
+      if (f[i] !== '(') throw new Error('bad'); i++;
+      const op = f[i];
+      if (op === '&' || op === '|') { i++; const kids = []; while (f[i] === '(') kids.push(node()); if (f[i] !== ')') throw new Error('bad'); i++; return { op, kids }; }
+      if (op === '!') { i++; const k = node(); if (f[i] !== ')') throw new Error('bad'); i++; return { op, kids: [k] }; }
+      const end = f.indexOf(')', i); const body = f.slice(i, end); i = end + 1; const m = body.match(/^([\w-]+)=(.*)$/); if (!m) throw new Error('bad'); return { attr: lc(m[1]), val: m[2] };
+    }
+    const n = node(); if (i !== f.length) throw new Error('bad'); return n;
+  }
+  function test(n, e) {
+    if (n.op === '&') return n.kids.every(k => test(k, e)); if (n.op === '|') return n.kids.some(k => test(k, e)); if (n.op === '!') return !test(n.kids[0], e);
+    const key = Object.keys(e.attrs).find(k => lc(k) === n.attr); const vals = key ? e.attrs[key] : [];
+    if (n.val === '*') return vals.length > 0;
+    const re = new RegExp('^' + n.val.split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+    return vals.some(v => re.test(v));
+  }
+  const ldifVal = (k, v) => /^[\x20-\x7e]*$/.test(v) && !/^[ :<]/.test(v) ? `${k}: ${v}` : `${k}:: ${I.b64(v)}`;
+  const ldif = (e, attrs) => { const out = [ldifVal('dn', e.dn)]; const want = attrs.filter(a => a !== '*').map(lc); const only1 = attrs.length === 1 && lc(attrs[0]) === 'dn' || attrs.includes('1.1'); if (!only1) Object.entries(e.attrs).forEach(([k, vs]) => { if (want.length && !want.includes(lc(k))) return; vs.forEach(v => out.push(ldifVal(k, v))); }); return out.join('\n'); };
+
+  // ------------------------------------------------------------------ auth
+  function bind(st, a, cmd) {
+    const D = a.D; if (!D) return null;
+    let pw = a.w; if (a.y) { const p = L.norm(a.y, st.cwd, HOME); const n = st.fs[p]; if (!n) throw CmdError(`${cmd}: could not open passwd file ${a.y}: No such file or directory`); pw = n.c.trim(); }
+    if (a.W) throw CmdError(`${cmd}: -W prompts for a password, which this simulation can't do. Use -y FILE.`);
+    const nd = normDn(D); const who = Object.keys(PW).find(k => normDn(k) === nd);
+    if (!who || pw !== PW[who]) throw CmdError('ldap_bind: Invalid credentials (49)');
+    if (who === ADMIN) st.flags.adminBind = true;
+    return who;
+  }
+  const canWrite = who => who === SVC || who === ADMIN;
+  function argsOf(toks) {
+    const a = { _pos: [] }; const takes = new Set(['-H', '-b', '-s', '-D', '-w', '-y', '-f', '-h', '-p']);
+    for (let i = 0; i < toks.length; i++) { const t = toks[i]; if (takes.has(t)) a[t.slice(1)] = toks[++i]; else if (/^-[xLWvncZ]+$/.test(t)) { if (t.includes('W')) a.W = true; if (t.includes('L')) a.L = (t.match(/L/g) || []).length; } else if (t.startsWith('-') && t.length > 1) throw CmdError(`invalid option -- '${t.slice(1)}' (this simulation supports -x -LLL -H -b -s -D -y -w -f)`); else a._pos.push(t); }
+    if (a.H && !/^ldaps?:\/\/(localhost|127\.0\.0\.1|ldap01)(:\d+)?\/?$/.test(a.H)) throw CmdError(`ldap_sasl_bind(SIMPLE): Can't contact LDAP server (-1)`);
+    return a;
+  }
+
+  // ------------------------------------------------------------------ LDIF apply (ldapmodify / ldapadd)
+  function applyLdif(st, text, who, defaultAdd, cmd) {
+    const recs = text.split(/\n\s*\n/).map(r => r.split('\n').filter(l => l.trim() && !l.startsWith('#'))).filter(r => r.length);
+    const out = [];
+    for (const rec of recs) {
+      const kv = rec.map(l => { if (l.trim() === '-') return ['-', '']; const m = l.match(/^([\w;-]+)(::?)\s?(.*)$/); if (!m) throw CmdError(`${cmd}: invalid format (line "${l}")`); return [m[1], m[2] === '::' ? I.unb64(m[3]) : m[3]]; });
+      if (lc(kv[0][0]) !== 'dn') throw CmdError(`${cmd}: invalid format: expected "dn:" first`);
+      const dn = kv[0][1]; if (!parseDn(dn)) throw CmdError(`${cmd}: invalid DN 34 (Invalid DN syntax)\n\tadditional info: invalid DN`);
+      let ct = defaultAdd ? 'add' : 'modify'; let body = kv.slice(1); if (body[0] && lc(body[0][0]) === 'changetype') { ct = lc(body[0][1]); body = body.slice(1); }
+      if (!who) throw CmdError(`${cmd === 'ldapadd' ? 'ldap_add' : 'ldap_modify'}: Strong(er) authentication required (8)\n\tadditional info: modifications require authentication (use -D and -y)`);
+      if (!canWrite(who)) throw CmdError(`${ct === 'add' ? 'ldap_add' : ct === 'delete' ? 'ldap_delete' : 'ldap_modify'}: Insufficient access (50)\n\tadditional info: no write access to ${ct === 'add' ? 'parent' : 'entry'}`);
+      if (ct === 'add') {
+        if (E(st, dn)) throw CmdError(`ldap_add: Already exists (68)\nadding new entry "${dn}"`);
+        if (!st.dit[parentOf(dn)]) throw CmdError(`ldap_add: No such object (32)\n\tmatched DN: ${BASE}\nadding new entry "${dn}"`);
+        const attrs = {}; body.forEach(([k, v]) => { (attrs[k] = attrs[k] || []).push(v); }); add(st, dn, attrs); out.push(`adding new entry "${dn}"`); continue;
+      }
+      const e = E(st, dn); if (!e) throw CmdError(`ldap_${ct}: No such object (32)\n\tmatched DN: ${BASE}\n${ct === 'delete' ? 'deleting' : 'modifying'} entry "${dn}"`);
+      if (ct === 'delete') { delete st.dit[normDn(dn)]; if (/^uid=/i.test(dn)) st.flags.deletedPerson = true; out.push(`deleting entry "${dn}"`); continue; }
+      let i = 0;
+      while (i < body.length) {
+        const [op, attr] = body[i++]; const vals = []; while (i < body.length && body[i][0] !== '-') vals.push(body[i++][1]); i++;
+        const key = Object.keys(e.attrs).find(k => lc(k) === lc(attr)) || attr; const cur = e.attrs[key] || [];
+        if (op === 'add') { const dup = vals.find(v => cur.includes(v)); if (dup) throw CmdError(`ldap_modify: Type or value exists (20)\n\tadditional info: modify/add: ${attr}: value #0 already exists\nmodifying entry "${dn}"`); e.attrs[key] = cur.concat(vals); }
+        else if (op === 'replace') e.attrs[key] = vals;
+        else if (op === 'delete') { if (!vals.length) delete e.attrs[key]; else { const miss = vals.find(v => !cur.includes(v)); if (miss) throw CmdError(`ldap_modify: No such attribute (16)\n\tadditional info: modify/delete: ${attr}: no such value\nmodifying entry "${dn}"`); e.attrs[key] = cur.filter(v => !vals.includes(v)); } }
+        else throw CmdError(`${cmd}: invalid format: unknown modify operation "${op}"`);
+      }
+      out.push(`modifying entry "${dn}"`);
+    }
+    return out.join('\n\n');
+  }
+
+  // ------------------------------------------------------------------ the script, simulated
+  function runScript(st, args) {
+    const p = L.norm(args[0] || '', st.cwd, HOME); const n = st.fs[p];
+    if (!n) throw CmdError(`bash: ${args[0]}: No such file or directory`);
+    const src = n.c; const csvArg = args[1];
+    if (!/\bdone < "\$CSV"/.test(src) || !/\besac\b/.test(src) || (src.match(/\{\s*$/gm) || []).length !== (src.match(/^\s*\}\s*$/gm) || []).length + (src.match(/\{ .*; \}\s*$/gm) || []).length * 0)
+      if (!/\bdone < "\$CSV"/.test(src) || !/\besac\b/.test(src)) throw CmdError(`${args[0]}: line ${src.split('\n').length}: syntax error: unexpected end of file`);
+    if (!csvArg) throw CmdError(`${args[0]}: line 6: 1: usage: onboard.sh FILE.csv`);
+    const cp = L.norm(csvArg, st.cwd, HOME); const csv = st.fs[cp]; if (!csv) throw CmdError(`${args[0]}: line 82: ${csvArg}: No such file or directory`);
+    const get = name => { const m = src.match(new RegExp('^' + name + '="([^"]*)"', 'm')); return m ? m[1] : ''; };
+    const bindDn = get('BIND_DN').replace('$BASE', BASE), pwFile = get('BIND_PW_FILE');
+    const ldapLine = (src.match(/^ldap\(\)\s*\{(.*)\}\s*$/m) || [])[1] || '';
+    if (/\s-w\s/.test(ldapLine) || /\s-w\s/.test(src.replace(/#.*$/gm, ''))) st.flags.pwInScript = true;
+    const join = src.slice(src.indexOf('join() {'), src.indexOf('\nleave() {'));
+    const dnTpl = (join.match(/local dn="([^"]+)"/) || [])[1];
+    const leaveBody = (src.split('\nleave() {')[1] || '').split(/\n\}/)[0];
+    const removes = /^\s*remove_from_groups\s+"?\$(\{uid\}|uid|1)"?/m.test(leaveBody);
+    let who; try { const pwPath = L.norm(pwFile, st.cwd, HOME); const pf = st.fs[pwPath]; if (!pf) throw CmdError(`ldapadd: could not open passwd file ${pwFile}: No such file or directory`); who = bind(st, { D: bindDn, y: pwFile }, 'ldapadd'); } catch (e) { throw e; }
+    if (/^ldap\(\)/m.test(src) && !/-y "\$BIND_PW_FILE"/.test(ldapLine) && !/\s-w\s/.test(ldapLine)) throw CmdError('ldap_bind: Invalid credentials (49)   (the ldap() helper no longer passes a password)');
+    const out = []; const auditLines = []; const ts = s => `2026-12-14T09:${String(12 + Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}Z`; let sec = 0;
+    const audit = m => auditLines.push(`${ts(sec++)} ${m}`);
+    const finish = (code, err) => { st.fs['/var/log/onboard/audit.log'].c += auditLines.map(x => x + '\n').join(''); st.flags.ran = true; if (code === 0) st.flags.ranClean = true; return err ? { text: out.concat([err]).join('\n'), cls: 'err' } : out.join('\n'); };
+    const rows = csv.c.split('\n').filter(Boolean).map(l => l.split(';'));
+    for (const [action, uid, display, given, sn, mail, groups] of rows) {
+      if (action === 'action' || !action) continue;
+      if (action === 'join') {
+        const exists = Object.values(st.dit).some(e => normDn(e.dn).endsWith(',ou=people,dc=contoso,dc=com') && (e.attrs.uid || []).includes(uid));
+        if (exists) { audit(`JOIN ${uid} exists, skipped`); out.push(`[join]  ${uid}: exists, skipping`); continue; }
+        if (!dnTpl) return finish(1, `${args[0]}: line 40: dn: unbound variable`);
+        const dn = dnTpl.replace(/\$\{display\/\/,\/\\\\,\}/g, display.replace(/,/g, '\\,')).replace(/\$\{?uid\}?/g, uid).replace(/\$\{?display\}?/g, display).replace(/\$\{?BASE\}?/g, BASE);
+        if (!parseDn(dn)) return finish(34, 'ldapadd: invalid DN 34 (Invalid DN syntax)\n\tadditional info: invalid DN');
+        if (!canWrite(who)) return finish(50, `ldap_add: Insufficient access (50)\n\tadditional info: no write access to parent\nadding new entry "${dn}"`);
+        if (parentOf(dn) !== 'ou=people,dc=contoso,dc=com') return finish(32, `ldap_add: No such object (32)\nadding new entry "${dn}"`);
+        if (E(st, dn)) return finish(68, `ldap_add: Already exists (68)\nadding new entry "${dn}"`);
+        applyJoin(st, { uid, display, given, sn, mail, groups }, dn); audit(`JOIN ${uid} created (${dn}) groups=${groups}`); out.push(`[join]  ${uid}: created`);
+      } else if (action === 'leave') {
+        if (!canWrite(who)) return finish(50, `ldap_modify: Insufficient access (50)\n\tadditional info: no write access to entry\nmodifying entry "uid=${uid},ou=people,${BASE}"`);
+        if (!E(st, `uid=${uid},ou=people,${BASE}`)) return finish(32, `ldap_modify: No such object (32)\nmodifying entry "uid=${uid},ou=people,${BASE}"`);
+        const removed = applyLeave(st, uid, removes); removed.forEach(g => audit(`LEAVE ${uid} removed from ${g}`)); audit(`LEAVE ${uid} disabled`); out.push(`[leave] ${uid}: disabled`);
+      }
+    }
+    return finish(0);
+  }
+
+  // ------------------------------------------------------------------ commands
+  function ldapCmds(lab) {
+    const S = () => lab.state;
+    const runner = { raw: true, desc: 'Run the onboarding script: ./onboard.sh FILE.csv', run: a => { const st = S(); return runScript(st, ['./onboard.sh'].concat(a._pos)); } };
+    return {
+      ldapsearch: { raw: true, desc: 'Search the directory: ldapsearch -x -LLL -b BASE "(filter)" [attrs]', run: a0 => {
+        const st = S(); const a = argsOf(a0._pos); bind(st, a, 'ldapsearch'); st.flags.searched = true;
+        const base = a.b || BASE; const be = E(st, base); if (!be) return { text: `No such object (32)\nMatched DN: ${BASE}`, cls: 'err' };
+        let f; try { f = parseFilter(a._pos[0] && a._pos[0].startsWith('(') ? a._pos[0] : '(objectClass=*)'); } catch (e) { throw CmdError(`ldapsearch: ldap_search_ext: Bad search filter (-7)`); }
+        const attrs = a._pos[0] && a._pos[0].startsWith('(') ? a._pos.slice(1) : a._pos; const nb = normDn(base); const scope = a.s || 'sub';
+        const hits = Object.values(st.dit).filter(e => { const n = normDn(e.dn); if (scope === 'base') return n === nb; if (scope === 'one') return parentOf(e.dn) === nb; return n === nb || n.endsWith(',' + nb); }).filter(e => test(f, e)).sort((x, y) => normDn(x.dn).split(',').reverse().join(',').localeCompare(normDn(y.dn).split(',').reverse().join(',')));
+        if (/memberuid/i.test(a._pos[0] || '')) st.flags.groupSearch = true;
+        const body = hits.map(e => ldif(e, attrs)).join('\n\n');
+        if ((a.L || 0) >= 3) return body;
+        return `# extended LDIF\n#\n# LDAPv3\n# base <${base}> with scope subtree\n# filter: ${a._pos[0] && a._pos[0].startsWith('(') ? a._pos[0] : '(objectclass=*)'}\n# requesting: ${attrs.join(' ') || 'ALL'}\n#\n\n${body}${body ? '\n\n' : ''}# search result\nsearch: 2\nresult: 0 Success\n\n# numResponses: ${hits.length + 1}\n# numEntries: ${hits.length}`;
+      } },
+      ldapwhoami: { raw: true, desc: 'Show who you bind as: ldapwhoami -x -D DN -y FILE', run: a0 => { const st = S(); const a = argsOf(a0._pos); const who = bind(st, a, 'ldapwhoami'); st.flags.whoami = true; return who ? 'dn:' + who : 'anonymous'; } },
+      ldapmodify: { raw: true, desc: 'Apply LDIF changes: ldapmodify -x -D DN -y FILE -f changes.ldif', run: a0 => { const st = S(); const a = argsOf(a0._pos); const who = bind(st, a, 'ldapmodify'); if (!a.f) throw CmdError('ldapmodify reads LDIF from a file here: write it with nano, then -f FILE'); const n = st.fs[L.norm(a.f, st.cwd, HOME)]; if (!n) throw CmdError(`ldapmodify: ${a.f}: No such file or directory`); return applyLdif(st, n.c, who, false, 'ldapmodify'); } },
+      ldapadd: { raw: true, desc: 'Add entries from LDIF: ldapadd -x -D DN -y FILE -f new.ldif', run: a0 => { const st = S(); const a = argsOf(a0._pos); const who = bind(st, a, 'ldapadd'); if (!a.f) throw CmdError('ldapadd reads LDIF from a file here: -f FILE'); const n = st.fs[L.norm(a.f, st.cwd, HOME)]; if (!n) throw CmdError(`ldapadd: ${a.f}: No such file or directory`); return applyLdif(st, n.c, who, true, 'ldapadd'); } },
+      ldapdelete: { raw: true, desc: 'Delete an entry: ldapdelete -x -D DN -y FILE "DN"', run: a0 => { const st = S(); const a = argsOf(a0._pos); const who = bind(st, a, 'ldapdelete'); const dn = a._pos[0]; if (!dn) throw CmdError('ldapdelete: no DN given'); if (!who) throw CmdError('ldap_delete: Strong(er) authentication required (8)'); if (!canWrite(who)) throw CmdError('ldap_delete: Insufficient access (50)'); if (!E(st, dn)) throw CmdError('ldap_delete: No such object (32)'); delete st.dit[normDn(dn)]; if (/^uid=/i.test(dn)) st.flags.deletedPerson = true; return ''; } },
+      './onboard.sh': runner, 'onboard.sh': runner,
+      bash: { raw: true, desc: 'Run a script: bash onboard.sh FILE.csv', run: a => { const st = S(); if (!a._pos.length) throw CmdError('An interactive bash isn\'t available here: run a script, e.g. bash onboard.sh hr/2026-12-14.csv'); return runScript(st, a._pos.filter(x => x !== '-x')); } }
+    };
+  }
+
+  // ------------------------------------------------------------------ checks & panel
+  const person0 = (st, uid) => Object.values(st.dit).filter(e => normDn(e.dn).endsWith(',ou=people,dc=contoso,dc=com') && (e.attrs.uid || []).includes(uid));
+  const groupsOf = (st, uid) => Object.values(st.dit).filter(e => (e.attrs.memberUid || []).includes(uid)).map(e => e.attrs.cn[0]).sort();
+  function scriptOk(st) {
+    const src = (st.fs[DIR + '/onboard.sh'] || {}).c || '';
+    if (/\s-w\s/.test(src.replace(/#.*$/gm, ''))) return 'The script now contains a password (-w). Use the password file with -y.';
+    const V = st.V;
+    if (V.fault === 'dn') { const tpl = (src.slice(src.indexOf('join() {')).match(/local dn="([^"]+)"/) || [])[1] || ''; const dn = tpl.replace(/\$\{display\/\/,\/\\\\,\}/g, 'Treviño\\, Jorge').replace(/\$\{?uid\}?/g, 'jtrevino').replace(/\$\{?display\}?/g, 'Treviño, Jorge').replace(/\$\{?BASE\}?/g, BASE); if (!parseDn(dn) || parentOf(dn) !== 'ou=people,dc=contoso,dc=com') return 'The DN the script builds still breaks on "Treviño, Jorge".'; return true; }
+    if (V.fault === 'bind') { const m = src.match(/^BIND_DN="([^"]*)"/m); const p = src.match(/^BIND_PW_FILE="([^"]*)"/m); const dn = m ? normDn(m[1].replace('$BASE', BASE)) : ''; if (dn === normDn(ADMIN)) return 'Don\'t run a nightly job as cn=admin: use the service account meant for it (README).'; if (dn !== normDn(SVC)) return 'The script still binds with an account that can\'t write.'; if (!p || p[1] !== '/etc/onboard/svc-onboard.pw') return 'BIND_DN and BIND_PW_FILE must belong to the same account.'; return true; }
+    const leaveBody = (src.split('\nleave() {')[1] || '').split(/\n\}/)[0]; if (!/^\s*remove_from_groups\s+"?\$(\{uid\}|uid|1)"?/m.test(leaveBody)) return 'leave() still doesn\'t remove the person from their groups (remove_from_groups exists but is never called).'; return true;
+  }
+  function dirOk(st) {
+    if (st.flags.deletedPerson) return 'A person entry was deleted. Leavers are disabled, not deleted (audit trail). Reset to try again.';
+    for (const r of ROWS.filter(r => r.action === 'join')) {
+      const es = person0(st, r.uid); if (!es.length) return `${r.uid} doesn't exist yet.`; if (es.length > 1) return `${r.uid} exists ${es.length} times: the run wasn't idempotent.`;
+      const want = r.groups.split(',').sort(); const got = groupsOf(st, r.uid); if (want.join() !== got.join()) return `${r.uid} groups are ${got.join(', ') || 'none'}; the feed says ${want.join(', ')}.`;
+    }
+    const d = person0(st, 'dsantos')[0]; if (!d) return 'dsantos is missing.';
+    if ((d.attrs.loginShell || [])[0] !== '/usr/sbin/nologin' || (d.attrs.shadowExpire || [])[0] !== '1') return 'dsantos is not disabled yet.';
+    const g = groupsOf(st, 'dsantos'); if (g.length) return `dsantos is still a member of ${g.join(', ')}.`;
+    return true;
+  }
+  function render(st) {
+    const people = Object.values(st.dit).filter(e => /,ou=people,/i.test(e.dn)).sort((a, b) => a.dn.localeCompare(b.dn));
+    const groups = Object.values(st.dit).filter(e => /,ou=groups,/i.test(e.dn));
+    $('#dit-panel').innerHTML = '<b>ou=people</b>' + people.map(e => { const off = (e.attrs.loginShell || [])[0] === '/usr/sbin/nologin'; return `<div style="padding-left:10px">${off ? '<span class="muted">○</span>' : '<span class="ok-t">●</span>'} ${esc(e.dn.split(',')[0])}</div>`; }).join('') +
+      '<b style="display:block;margin-top:6px">ou=groups</b>' + groups.map(g => `<div style="padding-left:10px">${esc(g.attrs.cn[0])}: <span class="muted">${esc((g.attrs.memberUid || []).join(', '))}</span></div>`).join('');
+  }
+  const cfg = { user: 'ruben', home: HOME, host: 'ldap01', ip: '10.0.0.12', adminIp: '10.0.0.2', extra: lab => Object.assign(I.shell(lab, { home: HOME, user: 'ruben', onRaw: (st, line) => { if (/\/var\/log\/onboard|cron\.log|audit\.log/.test(line) && /^(cat|tail|less|head|grep|more)\b/.test(line.trim())) st.flags.logRead = true; if (/\s-w\s/.test(line) && /ldap/.test(line)) st.flags.pwTyped = true; } }), ldapCmds(lab)) };
+  const penalties = st => [st.flags.pwInScript && 'a password in the script', st.flags.adminBind && 'binding as cn=admin'].filter(Boolean);
+  const TICKETS = { dn: ['INC-30551 · onboarding job failed', '"Two of Monday\'s three new hires can\'t log in, and Daniel Santos (left Friday) still has access. The 02:00 onboarding job failed." (service desk)'], bind: ['INC-30552 · onboarding job failed', '"None of Monday\'s new hires exist in LDAP, and the leaver is still active. Platform rotated LDAP service accounts on Friday." (service desk)'], groups: ['SEC-1184 · leaver still has VPN', '"Access review: Daniel Santos left on Friday and his account is disabled, but he is still in vpn-users and finance. Fix the process, not just this person." (security)'] };
+  const FIX = '<code>nano ~/iam/onboard.sh</code>';
+
+  let lab;
+  lab = Lab({
+    id: 'ldap-onboarding-lab', dialect: 'bash', variants: 3, termTitle: 'ruben@ldap01 — ~/iam',
+    prompt: st => `ruben@ldap01:${st.cwd === HOME ? '~' : st.cwd.replace(HOME, '~')}$ `,
+    banner: 'Ubuntu 24.04.1 LTS · OpenLDAP slapd 2.6.7 · ldap-utils\n\nType "help" for the commands. Start with: cd ~/iam && cat README.md\n',
+    createState, commands: lab => L.commands(lab, cfg), render,
+    onReset: st => { document.getElementById('ed-panel').hidden = true; const t = TICKETS[st.V.fault]; $('#wo-title').textContent = t[0]; $('#wo-text').innerHTML = t[1]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Diagnose: read the job\'s logs in <code>/var/log/onboard/</code> and check the directory with <code>ldapsearch</code>.',
+        check: st => (st.flags.logRead && st.flags.searched) || (!st.flags.logRead ? 'Read cron.log and audit.log in /var/log/onboard/.' : 'Query the directory with ldapsearch to see what really exists.'),
+        hints: ['The cron log has the LDAP error and its result code; the audit log says what the script believes it did.', 'Searches can be anonymous: <code>ldapsearch -x -LLL -b ou=people,dc=contoso,dc=com "(uid=*)" uid cn loginShell</code>. Groups live in <code>ou=groups</code> with <code>memberUid</code>.', st => ({ dn: '<code>cat /var/log/onboard/cron.log</code> (invalid DN syntax, code 34) and <code>ldapsearch -x -LLL -b ou=people,dc=contoso,dc=com "(uid=*)" dn</code>.', bind: '<code>cat /var/log/onboard/cron.log</code> (insufficient access, code 50) and <code>ldapwhoami -x -D cn=readonly,ou=service,dc=contoso,dc=com -y /etc/onboard/readonly.pw</code>.', groups: '<code>cat /var/log/onboard/audit.log</code> and <code>ldapsearch -x -LLL -b ou=groups,dc=contoso,dc=com "(memberUid=dsantos)" cn</code>.' })[st.V.fault]] },
+      { text: 'Fix <code>onboard.sh</code> so it works for every row of the feed, with the right bind account and no password in the script.',
+        check: st => scriptOk(st),
+        hints: [st => ({ dn: 'What is different about "Treviño, Jorge"? Commas separate the parts of a DN.', bind: 'Which account does the script bind as, and what is it allowed to do? README.md lists the accounts.', groups: 'Compare leave() with the helper functions defined above it.' })[st.V.fault], st => ({ dn: 'Build the DN from something stable and safe, the uid, instead of the display name (or escape the comma as <code>\\,</code>).', bind: 'Use the write account and its password file, both from the README. Don\'t switch to cn=admin.', groups: 'remove_from_groups is defined but never called, so leavers keep their group access.' })[st.V.fault], st => ({ dn: `${FIX}: change <code>local dn="cn=$display,ou=people,$BASE"</code> to <code>local dn="uid=$uid,ou=people,$BASE"</code>.`, bind: `${FIX}: <code>BIND_DN="${SVC}"</code> and <code>BIND_PW_FILE="/etc/onboard/svc-onboard.pw"</code>.`, groups: `${FIX}: in leave(), add <code>remove_from_groups "$uid"</code> before the final audit line.` })[st.V.fault]] },
+      { text: 'Rerun the feed: every new hire exists once with the right groups, and the leaver is disabled and in no groups.',
+        check: st => { const s = scriptOk(st); if (s !== true) return 'Fix the script first.'; const d = dirOk(st); if (d !== true) return d; if (!st.flags.ranClean) return 'Run ./onboard.sh hr/2026-12-14.csv so the fixed script does the work (and the audit log records it).'; return true; },
+        hints: ['The script skips people who already exist, so rerunning the whole feed is safe.', 'Run it from ~/iam with the feed as argument, then check the groups with ldapsearch.', '<code>cd ~/iam</code>, <code>./onboard.sh hr/2026-12-14.csv</code>, then <code>ldapsearch -x -LLL -b ou=groups,dc=contoso,dc=com "(memberUid=dsantos)" cn</code> (no results is good).'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ cmd: 'cd ~/iam' }, { cmd: 'cat README.md', note: 'The write account is svc-onboard, with a password file. The job must be idempotent.' }, { cmd: 'cat /var/log/onboard/cron.log' }];
+      if (V.fault === 'dn') s.push({ cmd: 'ldapsearch -x -LLL -b ou=people,dc=contoso,dc=com "(uid=*)" dn', note: 'mrios was created as cn=Mariana Ríos; the next row, "Treviño, Jorge", made an invalid DN: the comma splits the RDN. set -e stopped the run, so the leaver was never processed.' }, { cmd: 'grep "local dn" onboard.sh' });
+      if (V.fault === 'bind') s.push({ cmd: 'ldapwhoami -x -D cn=readonly,ou=service,dc=contoso,dc=com -y /etc/onboard/readonly.pw', note: 'The script binds as the read-only account: every write gets "Insufficient access (50)".' }, { cmd: 'ldapsearch -x -LLL -b ou=people,dc=contoso,dc=com "(uid=mrios)" dn', note: 'Nothing was created.' }, { cmd: 'grep BIND onboard.sh' });
+      if (V.fault === 'groups') s.push({ cmd: 'cat /var/log/onboard/audit.log', note: 'The audit log says dsantos was disabled, with no group removals.' }, { cmd: 'ldapsearch -x -LLL -b ou=groups,dc=contoso,dc=com "(memberUid=dsantos)" cn', note: 'He is still in staff, finance and vpn-users: a disabled login, but group-based access (VPN, shares) can still apply.' });
+      s.push({ cmd: 'nano onboard.sh', note: { dn: 'Use the uid for the RDN: stable and comma-free. The display name stays in cn.', bind: 'Bind as svc-onboard with its password file.', groups: 'Call remove_from_groups in leave().' }[V.fault] }, { run: api => api.fill('#ed-text', script(V, true), { instant: true }) }, { run: api => api.click('#ed-save') });
+      s.push({ cmd: './onboard.sh hr/2026-12-14.csv', note: 'Existing people are skipped; the rest is applied.' });
+      s.push({ cmd: 'ldapsearch -x -LLL -b ou=groups,dc=contoso,dc=com "(memberUid=dsantos)" cn', note: 'No results: the leaver is out of every group.' }, { cmd: 'ldapsearch -x -LLL -b ou=people,dc=contoso,dc=com "(uid=dsantos)" loginShell shadowExpire' });
+      return s;
+    },
+    debrief: [
+      { title: 'Result codes tell you where to look', text: '34 invalid DN syntax is a data/format problem, 50 insufficient access is the bind account\'s ACL, 49 invalid credentials is the password or DN, 32 no such object is a missing parent or entry.' },
+      { title: 'Stable RDNs', text: 'A DN built from a display name breaks on commas and changes on every name change. <code>uid=…</code> is stable; if a value must go in a DN, escape <code>, + " \\ &lt; &gt; ;</code>.' },
+      { title: 'Least privilege for jobs', text: 'Nightly jobs bind with a dedicated service account that can write only what they need, with the password in a protected file (<code>-y</code>). Not cn=admin, not <code>-w</code> in the script.' },
+      { title: 'Leavers lose all access', text: 'Disabling the login isn\'t enough: group membership drives VPN, file shares and apps. Removal from groups is part of the leaver process, and access reviews catch what scripts miss.' },
+      { title: 'Idempotent and audited', text: 'Search before you add, so a failed run can simply be rerun. The audit log records what the script did, and checking LDAP proves it.' }
+    ]
+  });
+  L.attachEditor(lab);
+})();
+</script>
+</body>
+</html>

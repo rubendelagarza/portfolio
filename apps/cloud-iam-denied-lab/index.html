@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: Cloud IAM AccessDenied from a federated CI deploy — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 33</div>
+    <h1>Lab: Cloud IAM AccessDenied from a federated CI deploy</h1>
+    <p>Pulse's GitHub Actions deploy signs in to the cloud with OIDC federation (no stored keys) and uploads the release, and today it is denied. Find which layer decides (federation trust, organization guardrail, identity permissions, resource policy, encryption key), fix it with least privilege, and prove another repository still can't get in. Three AWS environments, one Azure, one GCP.</p>
+    <div class="lab-meta"><span class="pill">Advanced</span><span class="pill">~15 min</span><span class="pill">AWS IAM · Azure RBAC · GCP IAM · OIDC federation</span><span class="pill">5 randomized environments</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> how cloud authorization is layered. Federation trust (the OIDC <code>sub</code>), organization guardrails (SCPs), identity permissions, resource policies and KMS all have a say, and an explicit deny wins. It covers reading AccessDenied messages to find the deciding layer, scoping trust to one repository and environment, and fixing with the narrowest permission instead of admin roles.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div id="lab-terminal"></div>
+        <div id="editor-slot"></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3 id="wo-title">Ticket</h3><p style="font-size:14px" id="wo-text"></p><p class="muted" style="font-size:12px;margin:0">Repo in <code>~/pulse</code>. Run the deploy with <code>gh workflow run deploy.yml</code> (add <code>-R contoso/marketing-site</code> to try as the other repo).</p></div>
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+        <div class="panel"><h3>Policy evaluation · last run</h3><div id="trace" style="font-size:12px;font-family:var(--mono);white-space:pre-wrap"></div></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 33 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/linux-sim.js"></script>
+<script src="../../assets/iam-sim.js"></script>
+<script>
+(function () {
+  const L = LinuxSim, I = IamSim, { CmdError } = Lab;
+  const HOME = '/home/ruben', DIR = HOME + '/pulse', ACCT = '111122223333', BUCKET = 'contoso-pulse-releases', KEY = `arn:aws:kms:us-east-1:${ACCT}:key/1f0e7c2a-5b8d-4e61-9a3c-7d2b9f4e0c18`;
+  const OBJ = `arn:aws:s3:::${BUCKET}/releases/pulse-3.4.0.zip`, ROLE = `arn:aws:iam::${ACCT}:role/deploy-pulse`;
+  const SUB = 'repo:contoso/pulse:environment:production', SUB_MKT = 'repo:contoso/marketing-site:ref:refs/heads/main';
+  const AZ = { sub: '9b2e5f10-3c7a-4d8e-b1f6-0a4c2e8d7f35', rg: 'rg-pulse', id: 'id-deploy-pulse', clientId: '6a1f3d9e-2b7c-4e05-8f41-c3d9a7b2e610', principal: 'e47c1b20-9d3a-4f8e-a6b2-15d0c9e8f374' };
+  const AZ_SCOPE_OK = `/subscriptions/${AZ.sub}/resourceGroups/${AZ.rg}/providers/Microsoft.Storage/storageAccounts/stpulsereleases`;
+  const GCP = { project: 'contoso-pulse-prod', num: '482915067321', sa: 'deploy-pulse@contoso-pulse-prod.iam.gserviceaccount.com' };
+  const $ = s => document.querySelector(s);
+  document.getElementById('editor-slot').innerHTML = L.editorHtml();
+  const VARIANTS = [{ cloud: 'aws', fault: 'scp' }, { cloud: 'aws', fault: 'trust' }, { cloud: 'aws', fault: 'kms' }, { cloud: 'azure', fault: 'fic' }, { cloud: 'gcp', fault: 'wif' }];
+  const J = o => JSON.stringify(o, null, 2) + '\n';
+
+  // ------------------------------------------------------------------ AWS documents
+  const trustDoc = open => ({ Version: '2012-10-17', Statement: [{ Sid: 'GitHubOIDC', Effect: 'Allow', Principal: { Federated: `arn:aws:iam::${ACCT}:oidc-provider/token.actions.githubusercontent.com` }, Action: 'sts:AssumeRoleWithWebIdentity', Condition: Object.assign({ StringEquals: Object.assign({ 'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com' }, open ? {} : { 'token.actions.githubusercontent.com:sub': SUB }) }, open ? { StringLike: { 'token.actions.githubusercontent.com:sub': 'repo:contoso/*' } } : {}) }] });
+  const deployDoc = (put, kms) => ({ Version: '2012-10-17', Statement: [{ Sid: 'ListReleases', Effect: 'Allow', Action: 's3:ListBucket', Resource: `arn:aws:s3:::${BUCKET}` }, { Sid: 'ReleaseObjects', Effect: 'Allow', Action: put ? ['s3:GetObject', 's3:PutObject'] : ['s3:GetObject'], Resource: `arn:aws:s3:::${BUCKET}/releases/*` }].concat(kms ? [{ Sid: 'ReleaseKey', Effect: 'Allow', Action: 'kms:GenerateDataKey', Resource: KEY }] : []) });
+  const bucketDoc = kms => ({ Version: '2012-10-17', Statement: [{ Sid: 'DenyInsecureTransport', Effect: 'Deny', Principal: '*', Action: 's3:*', Resource: [`arn:aws:s3:::${BUCKET}`, `arn:aws:s3:::${BUCKET}/*`], Condition: { Bool: { 'aws:SecureTransport': 'false' } } }].concat(kms ? [{ Sid: 'RequireKmsEncryption', Effect: 'Deny', Principal: '*', Action: 's3:PutObject', Resource: `arn:aws:s3:::${BUCKET}/*`, Condition: { StringNotEquals: { 's3:x-amz-server-side-encryption': 'aws:kms' } } }] : []) });
+  const scpDoc = { Version: '2012-10-17', Statement: [{ Sid: 'DenyOutsideApprovedRegions', Effect: 'Deny', NotAction: ['iam:*', 'sts:*', 'organizations:*', 'support:*', 'cloudfront:*', 'route53:*'], Resource: '*', Condition: { StringNotEquals: { 'aws:RequestedRegion': ['us-east-1'] } } }] };
+
+  const wild = (pat, v) => new RegExp('^' + String(pat).split('*').map(x => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i').test(String(v));
+  const arr = x => Array.isArray(x) ? x : x === undefined ? [] : [x];
+  function condOk(cond, ctx) {
+    for (const [op, kv] of Object.entries(cond || {})) for (const [k, want] of Object.entries(kv)) {
+      const have = ctx[k]; const ws = arr(want);
+      if (op === 'StringEquals' && !(have !== undefined && ws.some(w => w === have))) return false;
+      if (op === 'StringLike' && !(have !== undefined && ws.some(w => wild(w, have)))) return false;
+      if (op === 'StringNotEquals' && have !== undefined && ws.some(w => w === have)) return false;
+      if (op === 'StringNotEquals' && have === undefined && k !== 'aws:RequestedRegion') { /* missing key: condition matches (NotEquals on absent) */ }
+      if (op === 'StringNotLike' && have !== undefined && ws.some(w => wild(w, have))) return false;
+      if (op === 'Bool' && String(have) !== String(ws[0])) return false;
+    }
+    return true;
+  }
+  function evalDoc(doc, req, label) {
+    const hits = { deny: null, allow: null };
+    for (const s of arr(doc && doc.Statement)) {
+      const actOk = s.NotAction ? !arr(s.NotAction).some(a => wild(a, req.action)) : arr(s.Action).some(a => wild(a, req.action));
+      const resOk = s.Resource === undefined ? true : arr(s.Resource).some(r => wild(r, req.resource));
+      if (!actOk || !resOk || !condOk(s.Condition, req.ctx)) continue;
+      if (s.Effect === 'Deny' && !hits.deny) hits.deny = `${label}: ${s.Sid || 'statement'}`; if (s.Effect === 'Allow' && !hits.allow) hits.allow = `${label}: ${s.Sid || 'statement'}`;
+    }
+    return hits;
+  }
+  function awsAuthorize(st, req) {
+    const scp = evalDoc(scpDoc, req, 'SCP DenyOutsideApprovedRegions'); const idDocs = [['inline policy "deploy"', st.aws.inline]].concat(st.aws.attached.includes('AdministratorAccess') ? [['AdministratorAccess', { Statement: [{ Sid: 'AdministratorAccess', Effect: 'Allow', Action: '*', Resource: '*' }] }]] : []);
+    const ids = idDocs.map(([n, d]) => evalDoc(d, req, n)); const res = req.bucket ? evalDoc(st.aws.bucket, req, 'bucket policy') : { deny: null, allow: null };
+    const trace = [`${req.action} on ${req.resource.replace(`arn:aws:s3:::`, 's3://')}`];
+    if (scp.deny) { trace.push(`  ✗ explicit deny: ${scp.deny} (aws:RequestedRegion=${req.ctx['aws:RequestedRegion']})`); return { ok: false, why: 'with an explicit deny in a service control policy', trace }; }
+    trace.push('  ✓ SCP: not denied');
+    if (res.deny) { trace.push(`  ✗ explicit deny: ${res.deny}`); return { ok: false, why: 'with an explicit deny in a resource-based policy', trace }; }
+    const allow = ids.find(h => h.allow);
+    if (!allow) { trace.push('  ✗ no identity-based policy allows it (implicit deny)'); return { ok: false, why: `because no identity-based policy allows the ${req.action} action`, trace }; }
+    trace.push(`  ✓ allowed by ${allow.allow}`); return { ok: true, trace };
+  }
+
+  // ------------------------------------------------------------------ files
+  function workflow(V, region) {
+    const auth = V.cloud === 'aws' ? `      - uses: aws-actions/configure-aws-credentials@v4\n        with:\n          role-to-assume: ${ROLE}\n          aws-region: \${{ env.AWS_REGION }}` : V.cloud === 'azure' ? `      - uses: azure/login@v2\n        with:\n          client-id: ${AZ.clientId}\n          tenant-id: 7f3c2a91-0d4e-4b8a-9c61-2e5f8a1b3d07\n          subscription-id: ${AZ.sub}` : `      - uses: google-github-actions/auth@v2\n        with:\n          workload_identity_provider: projects/${GCP.num}/locations/global/workloadIdentityPools/github-pool/providers/github\n          service_account: ${GCP.sa}`;
+    return `name: deploy\n\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\n\npermissions:\n  id-token: write   # lets the job request a GitHub OIDC token\n  contents: read\n\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    environment: production\n${V.cloud === 'aws' ? `    env:\n      AWS_REGION: ${region}\n` : ''}    steps:\n      - uses: actions/checkout@v4\n${auth}\n      - run: ./scripts/deploy.sh\n`;
+  }
+  function deploySh(V, fixed) {
+    if (V.cloud === 'azure') return '#!/usr/bin/env bash\nset -euo pipefail\naz storage blob upload --account-name stpulsereleases --container-name releases \\\n  --name pulse-3.4.0.zip --file build/pulse-3.4.0.zip --auth-mode login --overwrite\n';
+    if (V.cloud === 'gcp') return `#!/usr/bin/env bash\nset -euo pipefail\ngcloud storage cp build/pulse-3.4.0.zip gs://${BUCKET}/releases/\n`;
+    return `#!/usr/bin/env bash\nset -euo pipefail\naws s3 cp build/pulse-3.4.0.zip s3://${BUCKET}/releases/pulse-3.4.0.zip${fixed ? ' \\\n  --sse aws:kms --sse-kms-key-id alias/pulse-releases' : ''}\n`;
+  }
+
+  function createState(v) {
+    const V = VARIANTS[v]; const fs = L.baseFs('ruben');
+    fs['/etc/hostname'] = L.f('iam-ops01\n'); fs[DIR] = L.d('ruben', 'ruben'); ['/.github', '/.github/workflows', '/scripts', '/iam', '/build'].forEach(d => { fs[DIR + d] = L.d('ruben', 'ruben'); });
+    fs[DIR + '/.github/workflows/deploy.yml'] = L.f(workflow(V, V.fault === 'scp' ? 'us-west-2' : 'us-east-1'), 'ruben', 'ruben');
+    fs[DIR + '/scripts/deploy.sh'] = L.f(deploySh(V, false), 'ruben', 'ruben', 0o755);
+    fs[DIR + '/build/pulse-3.4.0.zip'] = L.f('(binary)', 'ruben', 'ruben');
+    const st = { v, V, fs, cwd: DIR, env: {}, users: L.baseUsers('ruben'), services: { ssh: { installed: true, active: true, enabled: true } }, units: {}, packages: ['awscli', 'azure-cli', 'google-cloud-cli', 'gh'], ufw: { enabled: false, defaultIn: 'deny', rules: [] }, flags: {}, trace: '(no run yet)', runs: [] };
+    if (V.cloud === 'aws') {
+      st.aws = { trust: trustDoc(V.fault === 'trust'), inline: deployDoc(V.fault !== 'trust', false), bucket: bucketDoc(V.fault === 'kms'), attached: [] };
+      fs[DIR + '/iam/trust-policy.json'] = L.f(J(st.aws.trust), 'ruben', 'ruben'); fs[DIR + '/iam/deploy-policy.json'] = L.f(J(st.aws.inline), 'ruben', 'ruben');
+      fs[DIR + '/iam/bucket-policy.json'] = L.f(J(st.aws.bucket), 'ruben', 'ruben'); fs[DIR + '/iam/scp-region-guard.json'] = L.f('// Read-only copy. Owned by the Cloud Platform team (applied at the OU "Workloads").\n' + J(scpDoc), 'ruben', 'ruben');
+      fs[DIR + '/README.md'] = L.f(`# pulse deploy\n\nGitHub Actions (environment: production) assumes ${ROLE} via OIDC and uploads the release to s3://${BUCKET}/releases/.\nAccount ${ACCT}. Our workloads run in us-east-1 (see iam/scp-region-guard.json).\nApply policy changes with:\n  aws iam put-role-policy --role-name deploy-pulse --policy-name deploy --policy-document file://iam/deploy-policy.json\n  aws iam update-assume-role-policy --role-name deploy-pulse --policy-document file://iam/trust-policy.json\nKMS key for releases: alias/pulse-releases (${KEY})\n`, 'ruben', 'ruben');
+    } else if (V.cloud === 'azure') {
+      st.az = { subject: 'repo:contoso/pulse:ref:refs/heads/main', assignments: [{ role: 'Storage Blob Data Contributor', scope: `/subscriptions/${AZ.sub}/resourceGroups/${AZ.rg}/providers/Microsoft.Storage/storageAccounts/stpulsedev` }, { role: 'Reader', scope: `/subscriptions/${AZ.sub}/resourceGroups/${AZ.rg}` }] };
+      fs[DIR + '/README.md'] = L.f(`# pulse deploy (Azure)\n\nGitHub Actions (environment: production) signs in as the user-assigned managed identity ${AZ.id} (client ID ${AZ.clientId}) in ${AZ.rg} through a federated identity credential, then uploads to the storage account stpulsereleases, container "releases".\nUseful:\n  az identity federated-credential list --identity-name ${AZ.id} --resource-group ${AZ.rg}\n  az role assignment list --assignee ${AZ.clientId} --all -o table\nGitHub OIDC subject formats: repo:ORG/REPO:ref:refs/heads/BRANCH, repo:ORG/REPO:environment:NAME, repo:ORG/REPO:pull_request\n`, 'ruben', 'ruben');
+    } else {
+      st.gcp = { condition: "assertion.repository_owner == 'contoso' && assertion.ref == 'refs/heads/release'", bucket: [{ role: 'roles/storage.objectViewer', member: `serviceAccount:${GCP.sa}` }], project: [] };
+      fs[DIR + '/README.md'] = L.f(`# pulse deploy (GCP)\n\nGitHub Actions authenticates through Workload Identity Federation (pool github-pool, provider github) and impersonates ${GCP.sa}, then uploads to gs://${BUCKET}/releases/.\nThe service account lets principalSet .../attribute.repository/contoso/pulse impersonate it.\nUseful:\n  gcloud iam workload-identity-pools providers describe github --workload-identity-pool=github-pool --location=global\n  gcloud storage buckets get-iam-policy gs://${BUCKET}\nWe deploy from main since 2026-12-01 (the release branch was retired).\n`, 'ruben', 'ruben');
+    }
+    return st;
+  }
+
+  // ------------------------------------------------------------------ deploy simulation
+  function deploy(st, repo) {
+    const V = st.V; const mkt = repo === 'contoso/marketing-site'; const out = [`✓ Created workflow_dispatch event for deploy.yml at main (${repo})`, '', `deploy (environment: ${mkt ? 'none' : 'production'})`, '  ✓ Run actions/checkout@v4']; const trace = [];
+    const fin = (ok, extra) => { st.trace = trace.join('\n'); const r = { repo, ok, cfg: cfgKey(st) }; st.runs.push(r); out.push(...(extra || [])); return ok ? out.join('\n') : { text: out.join('\n'), cls: 'err' }; };
+    if (V.cloud === 'aws') {
+      const wf = (L.get(st, DIR + '/.github/workflows/deploy.yml') || {}).c || ''; const region = ((wf.match(/AWS_REGION:\s*([\w-]+)/) || [])[1]) || 'us-east-1';
+      const sub = mkt ? SUB_MKT : SUB; trace.push(`token sub: ${sub}`);
+      const t = evalDoc(st.aws.trust, { action: 'sts:AssumeRoleWithWebIdentity', resource: ROLE, ctx: { 'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com', 'token.actions.githubusercontent.com:sub': sub } }, 'trust policy');
+      out.push('  ▸ aws-actions/configure-aws-credentials@v4');
+      if (!t.allow) { trace.push('  ✗ trust policy: no statement allows this sub → AssumeRole denied'); out.push('    Error: Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity'); return fin(false); }
+      trace.push(`  ✓ trust policy allows (${t.allow.split(': ')[1]})`); out.push(`    Assumed role ${ROLE}`, '  ▸ Run ./scripts/deploy.sh');
+      const sh = (L.get(st, DIR + '/scripts/deploy.sh') || {}).c || ''; const sse = /--sse\s+aws:kms/.test(sh) ? 'aws:kms' : /--sse\s+AES256/.test(sh) ? 'AES256' : undefined; const keyOk = /--sse-kms-key-id\s+(alias\/pulse-releases|\S*1f0e7c2a-5b8d)/.test(sh);
+      const ctx = { 'aws:RequestedRegion': region, 'aws:SecureTransport': 'true' }; if (sse) ctx['s3:x-amz-server-side-encryption'] = sse;
+      const put = awsAuthorize(st, { action: 's3:PutObject', resource: OBJ, ctx, bucket: true }); trace.push(...put.trace);
+      const fail = (act, res, why) => out.push(`    upload failed: build/pulse-3.4.0.zip to s3://${BUCKET}/releases/pulse-3.4.0.zip An error occurred (AccessDenied) when calling the PutObject operation: User: arn:aws:sts::${ACCT}:assumed-role/deploy-pulse/GitHubActions is not authorized to perform: ${act} on resource: "${res}" ${why}`, 'Error: Process completed with exit code 1.');
+      if (!put.ok) { fail('s3:PutObject', OBJ, put.why); return fin(false); }
+      if (sse === 'aws:kms') {
+        if (!keyOk) { out.push('    upload failed: An error occurred (KMS.NotFoundException) when calling the PutObject operation: Invalid keyId (use --sse-kms-key-id alias/pulse-releases)', 'Error: Process completed with exit code 1.'); trace.push('  ✗ KMS key not specified'); return fin(false); }
+        const k = awsAuthorize(st, { action: 'kms:GenerateDataKey', resource: KEY, ctx: { 'aws:RequestedRegion': region } }); trace.push(...k.trace);
+        if (!k.ok) { fail('kms:GenerateDataKey', KEY, k.why); return fin(false); }
+      }
+      out.push(`    upload: build/pulse-3.4.0.zip to s3://${BUCKET}/releases/pulse-3.4.0.zip`, '✓ deploy completed in 41s'); return fin(true);
+    }
+    if (V.cloud === 'azure') {
+      const sub = mkt ? SUB_MKT : SUB; trace.push(`token sub: ${sub}`, `federated credential subject: ${st.az.subject}`); out.push('  ▸ azure/login@v2');
+      if (st.az.subject !== sub) { trace.push('  ✗ no federated credential matches this subject'); out.push(`    Error: AADSTS700213: No matching federated identity record found for presented assertion subject '${sub}'. Please check your federated identity credential Subject, Audience and Issuer against the presented assertion.`, 'Error: Login failed with Error: The process \'/usr/bin/az\' failed with exit code 1.'); return fin(false); }
+      trace.push('  ✓ federated credential matches'); out.push(`    Login successful (managed identity ${AZ.id})`, '  ▸ Run ./scripts/deploy.sh');
+      const target = `${AZ_SCOPE_OK}/blobServices/default/containers/releases`;
+      const dataRoles = ['Storage Blob Data Contributor', 'Storage Blob Data Owner'];
+      const grant = st.az.assignments.find(a => dataRoles.includes(a.role) && (target + '/').toLowerCase().startsWith((a.scope + '/').toLowerCase()));
+      st.az.assignments.forEach(a => trace.push(`  · ${a.role} @ …${a.scope.split('/').slice(-2).join('/')}`));
+      if (!grant) { trace.push('  ✗ no data-plane role (Storage Blob Data …) covers stpulsereleases/releases'); out.push('    ErrorCode:AuthorizationPermissionMismatch', '    Message: This request is not authorized to perform this operation using this permission.', 'Error: Process completed with exit code 1.'); return fin(false); }
+      trace.push(`  ✓ ${grant.role} covers the container`); out.push('    Finished[#############################################################]  100.0000%', '✓ deploy completed in 33s'); return fin(true);
+    }
+    // gcp
+    const claims = { repository: repo, repository_owner: 'contoso', ref: 'refs/heads/main' }; trace.push(`assertion.repository=${claims.repository}, ref=${claims.ref}`, `attribute condition: ${st.gcp.condition}`); out.push('  ▸ google-github-actions/auth@v2');
+    const cond = evalCel(st.gcp.condition, claims);
+    if (cond === null) { trace.push('  ✗ the condition does not parse'); out.push('    Error: failed to generate Google Cloud federated token: {"error":"invalid_request","error_description":"Invalid attribute condition."}'); return fin(false); }
+    if (!cond) { trace.push('  ✗ rejected by the attribute condition'); out.push(`    Error: google-github-actions/auth failed with: failed to generate Google Cloud federated token for //iam.googleapis.com/projects/${GCP.num}/locations/global/workloadIdentityPools/github-pool/providers/github: {"error":"unauthorized_client","error_description":"The given credential is rejected by the attribute condition."}`); return fin(false); }
+    trace.push('  ✓ attribute condition passes');
+    if (repo !== 'contoso/pulse') { trace.push('  ✗ principalSet for this repository may not impersonate the service account'); out.push(`    Error: google-github-actions/auth failed with: failed to generate OAuth 2.0 Access Token for ${GCP.sa}: Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist).`); return fin(false); }
+    trace.push(`  ✓ impersonating ${GCP.sa}`); out.push(`    Created credentials for ${GCP.sa}`, '  ▸ Run ./scripts/deploy.sh');
+    const roles = st.gcp.bucket.concat(st.gcp.project).filter(b => b.member === `serviceAccount:${GCP.sa}`).map(b => b.role); trace.push(`  · roles: ${roles.join(', ') || 'none'}`);
+    if (!roles.some(r => ['roles/storage.objectCreator', 'roles/storage.objectAdmin', 'roles/storage.admin', 'roles/owner', 'roles/editor'].includes(r))) { trace.push('  ✗ missing storage.objects.create'); out.push(`    ERROR: (gcloud.storage.cp) HTTPError 403: ${GCP.sa} does not have storage.objects.create access to the Google Cloud Storage object. Permission 'storage.objects.create' denied on resource (or it may not exist).`, 'Error: Process completed with exit code 1.'); return fin(false); }
+    trace.push('  ✓ storage.objects.create granted'); out.push(`    Copying file://build/pulse-3.4.0.zip to gs://${BUCKET}/releases/pulse-3.4.0.zip`, '      Completed files 1/1 | 18.2MiB/18.2MiB', '✓ deploy completed in 29s'); return fin(true);
+  }
+  function evalCel(expr, a) {
+    const s = String(expr || '').trim(); if (!s) return true; if (s === 'true') return true;
+    const orParts = s.split('||'); let any = false;
+    for (const part of orParts) { let all = true; for (const t of part.split('&&')) { const m = t.trim().replace(/^\(|\)$/g, '').trim().match(/^assertion\.(\w+)\s*(==|!=)\s*['"]([^'"]*)['"]$/); if (!m) return null; const v = a[m[1]]; const eq = v === m[3]; if (m[2] === '==' ? !eq : eq) all = false; } if (all) any = true; }
+    return any;
+  }
+  const cfgKey = st => JSON.stringify([st.aws, st.az, st.gcp, (L.get(st, DIR + '/.github/workflows/deploy.yml') || {}).c, (L.get(st, DIR + '/scripts/deploy.sh') || {}).c]);
+
+  // ------------------------------------------------------------------ CLIs
+  function opt(t, name) { const i = t.indexOf(name); if (i >= 0) return t[i + 1]; const eq = t.find(x => x.startsWith(name + '=')); return eq ? eq.slice(name.length + 1) : undefined; }
+  function readDoc(st, ref) { if (!ref) throw CmdError('aws: error: argument --policy-document is required'); const p = ref.replace(/^file:\/\//, ''); const n = st.fs[L.norm(p, st.cwd, HOME)]; if (!n) throw CmdError(`Error parsing parameter '--policy-document': Unable to load paramfile ${ref}: [Errno 2] No such file or directory: '${p}'`); let d; try { d = JSON.parse(n.c.replace(/^\s*\/\/.*$/gm, '')); } catch (e) { throw CmdError('An error occurred (MalformedPolicyDocument) when calling the operation: Syntax errors in policy.'); } if (!d.Statement) throw CmdError('An error occurred (MalformedPolicyDocument) when calling the operation: Policy document must contain Statement.'); return d; }
+  function aws(st, t) {
+    if (st.V.cloud !== 'aws') throw CmdError('Unable to locate credentials. You can configure credentials by running "aws configure". (This environment is not on AWS.)');
+    const [svc, op] = t; st.flags.inspected = st.flags.inspected || /^(get|list|describe)/.test(op || '');
+    if (svc === 'sts' && op === 'get-caller-identity') return J({ UserId: 'AIDAQ3EXAMPLE7RUBEN', Account: ACCT, Arn: `arn:aws:iam::${ACCT}:user/ruben` }).trim();
+    if (svc === 'iam') {
+      const role = opt(t, '--role-name'); if (op !== 'list-roles' && role !== 'deploy-pulse') throw CmdError(`An error occurred (NoSuchEntity) when calling the ${op} operation: The role with name ${role || '(none)'} cannot be found.`);
+      if (op === 'get-role') return J({ Role: { RoleName: 'deploy-pulse', Arn: ROLE, AssumeRolePolicyDocument: st.aws.trust, MaxSessionDuration: 3600 } }).trim();
+      if (op === 'get-role-policy') { if (opt(t, '--policy-name') !== 'deploy') throw CmdError('An error occurred (NoSuchEntity) when calling the GetRolePolicy operation: The role policy with name ' + opt(t, '--policy-name') + ' cannot be found.'); return J({ RoleName: 'deploy-pulse', PolicyName: 'deploy', PolicyDocument: st.aws.inline }).trim(); }
+      if (op === 'list-role-policies') return J({ PolicyNames: ['deploy'] }).trim();
+      if (op === 'list-attached-role-policies') return J({ AttachedPolicies: st.aws.attached.map(p => ({ PolicyName: p, PolicyArn: 'arn:aws:iam::aws:policy/' + p })) }).trim();
+      if (op === 'put-role-policy') { if (opt(t, '--policy-name') !== 'deploy') throw CmdError('(Keep one inline policy: --policy-name deploy.)'); st.aws.inline = readDoc(st, opt(t, '--policy-document')); return ''; }
+      if (op === 'update-assume-role-policy') { st.aws.trust = readDoc(st, opt(t, '--policy-document')); return ''; }
+      if (op === 'attach-role-policy') { const arn = opt(t, '--policy-arn') || ''; const n = arn.split('/').pop(); if (!/^arn:aws:iam::aws:policy\//.test(arn)) throw CmdError('An error occurred (NoSuchEntity) when calling the AttachRolePolicy operation: Policy ' + arn + ' does not exist or is not attachable.'); st.aws.attached.push(n); if (/AdministratorAccess|PowerUserAccess|AmazonS3FullAccess/.test(n)) st.flags.broad = n; return ''; }
+      if (op === 'detach-role-policy') { const n = (opt(t, '--policy-arn') || '').split('/').pop(); st.aws.attached = st.aws.attached.filter(x => x !== n); return ''; }
+    }
+    if (svc === 's3api') {
+      if (opt(t, '--bucket') !== BUCKET) throw CmdError('An error occurred (NoSuchBucket): The specified bucket does not exist');
+      if (op === 'get-bucket-policy') return J({ Policy: JSON.stringify(st.aws.bucket) }).trim();
+      if (op === 'put-bucket-policy') { const ref = opt(t, '--policy'); st.aws.bucket = readDoc(st, ref); if (st.V.fault === 'kms' && !arr(st.aws.bucket.Statement).some(s => s.Sid === 'RequireKmsEncryption' || (s.Condition && JSON.stringify(s.Condition).includes('x-amz-server-side-encryption')))) st.flags.weakenedBucket = true; return ''; }
+      if (op === 'delete-bucket-policy') { st.aws.bucket = { Statement: [] }; st.flags.weakenedBucket = true; return ''; }
+      if (op === 'get-bucket-encryption') return J({ ServerSideEncryptionConfiguration: { Rules: [{ ApplyServerSideEncryptionByDefault: { SSEAlgorithm: 'aws:kms', KMSMasterKeyID: KEY }, BucketKeyEnabled: true }] } }).trim();
+    }
+    if (svc === 'kms' && op === 'describe-key') return J({ KeyMetadata: { KeyId: KEY.split('/')[1], Arn: KEY, Description: 'Pulse releases', KeyState: 'Enabled', KeyManager: 'CUSTOMER' } }).trim();
+    if (svc === 'organizations') throw CmdError('An error occurred (AccessDeniedException) when calling the ' + (op || '') + ' operation: You don\'t have permissions to access this resource. (SCPs are managed by the Cloud Platform team in the management account; read iam/scp-region-guard.json.)');
+    if (svc === 's3' && op === 'ls') return '2026-12-01 09:12:44   18874211 pulse-3.3.2.zip';
+    throw CmdError(`This lab supports: aws sts get-caller-identity; aws iam get-role | get-role-policy | list-role-policies | list-attached-role-policies | put-role-policy | update-assume-role-policy | attach-role-policy | detach-role-policy (--role-name deploy-pulse); aws s3api get-bucket-policy | put-bucket-policy | get-bucket-encryption --bucket ${BUCKET}; aws kms describe-key`);
+  }
+  function az(st, t) {
+    if (st.V.cloud !== 'azure') throw CmdError('Please run \'az login\' to setup account. (This environment is not on Azure.)');
+    const line = t.join(' '); if (/^(account show)/.test(line)) return J({ id: AZ.sub, name: 'contoso-pulse-prod', user: { name: 'ruben@contoso.com', type: 'user' } }).trim();
+    if (/^identity federated-credential (list|show)/.test(line)) { st.flags.inspected = true; return J([{ name: 'gh-pulse', issuer: 'https://token.actions.githubusercontent.com', subject: st.az.subject, audiences: ['api://AzureADTokenExchange'] }]).trim(); }
+    if (/^identity federated-credential update/.test(line) || /^identity federated-credential create/.test(line)) { const s = opt(t, '--subject'); if (!s) throw CmdError('the following arguments are required: --subject'); if (/[*?]/.test(s)) throw CmdError('(BadRequest) Subject must be an exact value; wildcards are not supported.'); st.az.subject = s; return J({ name: opt(t, '--name') || 'gh-pulse', issuer: 'https://token.actions.githubusercontent.com', subject: s, audiences: ['api://AzureADTokenExchange'] }).trim(); }
+    if (/^identity show/.test(line)) { st.flags.inspected = true; return J({ name: AZ.id, clientId: AZ.clientId, principalId: AZ.principal, resourceGroup: AZ.rg }).trim(); }
+    if (/^role assignment list/.test(line)) { st.flags.inspected = true; return 'Principal                             Role                           Scope\n------------------------------------  -----------------------------  -----\n' + st.az.assignments.map(a => `${AZ.clientId}  ${a.role.padEnd(29)}  ${a.scope}`).join('\n'); }
+    if (/^role assignment create/.test(line)) { const role = opt(t, '--role'), scope = opt(t, '--scope'), who = opt(t, '--assignee') || opt(t, '--assignee-object-id'); if (!role || !scope || !who) throw CmdError('the following arguments are required: --role, --scope, --assignee'); if (![AZ.clientId, AZ.principal].includes(who)) throw CmdError(`Cannot find user or service principal in graph database for '${who}'.`); if (/^(Owner|Contributor|User Access Administrator)$/i.test(role) || /^\/subscriptions\/[^/]+\/?$/.test(scope)) st.flags.broad = `${role} at ${scope}`; st.az.assignments.push({ role, scope }); return J({ principalId: AZ.principal, roleDefinitionName: role, scope }).trim(); }
+    if (/^role assignment delete/.test(line)) { const role = opt(t, '--role'), scope = opt(t, '--scope'); st.az.assignments = st.az.assignments.filter(a => !(a.role === role && (!scope || a.scope === scope))); return ''; }
+    if (/^storage account show/.test(line)) return J({ name: opt(t, '--name'), id: `/subscriptions/${AZ.sub}/resourceGroups/${AZ.rg}/providers/Microsoft.Storage/storageAccounts/${opt(t, '--name')}` }).trim();
+    throw CmdError(`This lab supports: az account show; az identity show|federated-credential list|update (--identity-name ${AZ.id} --resource-group ${AZ.rg}); az role assignment list|create|delete; az storage account show --name NAME --resource-group ${AZ.rg}`);
+  }
+  function gcloud(st, t) {
+    if (st.V.cloud !== 'gcp') throw CmdError('ERROR: (gcloud) You do not currently have an active account selected. (This environment is not on GCP.)');
+    const line = t.join(' ');
+    if (/^iam workload-identity-pools providers describe/.test(line)) { st.flags.inspected = true; return `attributeCondition: ${st.gcp.condition}\nattributeMapping:\n  attribute.ref: assertion.ref\n  attribute.repository: assertion.repository\n  attribute.repository_owner: assertion.repository_owner\n  google.subject: assertion.sub\ndisplayName: GitHub\nname: projects/${GCP.num}/locations/global/workloadIdentityPools/github-pool/providers/github\noidc:\n  issuerUri: https://token.actions.githubusercontent.com\nstate: ACTIVE`; }
+    if (/^iam workload-identity-pools providers update-oidc/.test(line)) { const c = opt(t, '--attribute-condition'); if (c === undefined) throw CmdError('ERROR: (gcloud.iam.workload-identity-pools.providers.update-oidc) Must specify at least one field to update.'); if (evalCel(c, { repository: 'x', repository_owner: 'x', ref: 'x' }) === null) throw CmdError('ERROR: (gcloud.iam.workload-identity-pools.providers.update-oidc) INVALID_ARGUMENT: The attribute condition must be a valid CEL expression (this lab supports assertion.X == \'value\' joined by && and ||).'); st.gcp.condition = c; return 'Updated workload identity pool provider [github].'; }
+    if (/^iam service-accounts get-iam-policy/.test(line)) { st.flags.inspected = true; return `bindings:\n- members:\n  - principalSet://iam.googleapis.com/projects/${GCP.num}/locations/global/workloadIdentityPools/github-pool/attribute.repository/contoso/pulse\n  role: roles/iam.workloadIdentityUser`; }
+    if (/^storage buckets get-iam-policy/.test(line)) { st.flags.inspected = true; return 'bindings:\n- members:\n  - projectOwner:contoso-pulse-prod\n  role: roles/storage.legacyBucketOwner\n' + st.gcp.bucket.map(b => `- members:\n  - ${b.member}\n  role: ${b.role}`).join('\n'); }
+    if (/^(storage buckets|projects) remove-iam-policy-binding/.test(line)) { const m = opt(t, '--member'), r = opt(t, '--role'); st.gcp.bucket = st.gcp.bucket.filter(b => !(b.member === m && b.role === r)); st.gcp.project = st.gcp.project.filter(b => !(b.member === m && b.role === r)); return 'Updated IAM policy.'; }
+    if (/^storage buckets add-iam-policy-binding/.test(line)) { const m = opt(t, '--member'), r = opt(t, '--role'); if (!m || !r) throw CmdError('ERROR: argument --member and --role are required'); if (/storage\.admin$/.test(r)) st.flags.broad = r; st.gcp.bucket.push({ member: m, role: r }); return `Updated IAM policy for bucket [${BUCKET}].`; }
+    if (/^projects add-iam-policy-binding/.test(line)) { const m = opt(t, '--member'), r = opt(t, '--role'); if (/roles\/(owner|editor|storage\.admin)/.test(r || '')) st.flags.broad = r; st.gcp.project.push({ member: m, role: r }); return `Updated IAM policy for project [${GCP.project}].`; }
+    throw CmdError('This lab supports: gcloud iam workload-identity-pools providers describe|update-oidc github --workload-identity-pool=github-pool --location=global [--attribute-condition=...]; gcloud iam service-accounts get-iam-policy SA; gcloud storage buckets get-iam-policy|add-iam-policy-binding gs://' + BUCKET);
+  }
+  function gh(st, t) {
+    if (t[0] === 'workflow' && t[1] === 'run') { const repo = opt(t, '-R') || opt(t, '--repo') || 'contoso/pulse'; if (!['contoso/pulse', 'contoso/marketing-site'].includes(repo)) throw CmdError(`could not find repository ${repo}`); return deploy(st, repo); }
+    throw CmdError('This lab supports: gh workflow run deploy.yml [-R contoso/marketing-site]');
+  }
+
+  // ------------------------------------------------------------------ checks
+  const lastFor = (st, repo) => st.runs.filter(r => r.repo === repo).pop();
+  function leastPriv(st) {
+    const broadNow = st.V.cloud === 'aws' ? st.aws.attached.find(n => /AdministratorAccess|PowerUserAccess|AmazonS3FullAccess/.test(n)) : st.V.cloud === 'azure' ? (st.az.assignments.find(a => /^(Owner|Contributor|User Access Administrator)$/i.test(a.role) || /^\/subscriptions\/[^/]+\/?$/.test(a.scope)) || {}).role : (st.gcp.bucket.concat(st.gcp.project).find(b => /roles\/(owner|editor|storage\.admin)$/.test(b.role)) || {}).role;
+    if (broadNow) return `${broadNow} grants far more than an upload needs. Remove it (detach / role assignment delete / remove-iam-policy-binding) and grant only the missing permission.`;
+    if (st.flags.weakenedBucket) return 'The bucket\'s encryption guardrail was removed or weakened. Comply with it instead.';
+    if (st.V.cloud === 'aws') {
+      const stm = arr(st.aws.inline.Statement); if (stm.some(s => s.Effect === 'Allow' && (arr(s.Action).some(a => a === '*' || /^s3:\*$|^kms:\*$/.test(a)) || arr(s.Resource).includes('*')))) return 'The deploy policy uses wildcards (Action * / Resource *). Name the actions and resources.';
+      const t = JSON.stringify(st.aws.trust); if (/repo:contoso\/\*|repo:\*/.test(t) || !t.includes(SUB)) return 'The trust policy must pin the sub to repo:contoso/pulse:environment:production.';
+      if (st.attachedOther) return true;
+    }
+    if (st.V.cloud === 'gcp' && !/assertion\.repository\s*==\s*['"]contoso\/pulse['"]/.test(st.gcp.condition)) return 'Keep the attribute condition tied to the repository (assertion.repository == \'contoso/pulse\').';
+    return true;
+  }
+  function deployOk(st) { const l = lastFor(st, 'contoso/pulse'); const lp = leastPriv(st); if (lp !== true) return lp; if (!l) return 'Run the deploy.'; if (!l.ok) return 'The latest Pulse deploy still fails: read its error and the evaluation panel.'; if (l.cfg !== cfgKey(st)) return 'Configuration changed since the last successful run: run the deploy again.'; return true; }
+  function otherDenied(st) { if (deployOk(st) !== true) return 'Get the Pulse deploy working first.'; const l = lastFor(st, 'contoso/marketing-site'); if (!l || l.cfg !== cfgKey(st)) return 'Prove the boundary: run the deploy as contoso/marketing-site with the final configuration.'; return !l.ok || 'contoso/marketing-site can deploy to Pulse\'s releases: the trust is too wide.'; }
+  const penalties = st => [st.flags.broad && 'an admin/broad role', st.flags.weakenedBucket && 'weakening the bucket policy'].filter(Boolean);
+
+  // ------------------------------------------------------------------ solution
+  function solution(st) {
+    const V = st.V; const s = [{ cmd: 'cat README.md' }, { cmd: 'gh workflow run deploy.yml', note: { scp: 'Explicit deny in a service control policy: an organization guardrail, not the role.', trust: 'No identity-based policy allows s3:PutObject. The role can read releases but not write them.', kms: 'Explicit deny in the bucket policy: uploads must use KMS encryption.', fic: 'AADSTS700213: the federated credential expects the branch-based subject, but the job runs in the production environment.', wif: 'The provider\'s attribute condition still expects the old release branch.' }[V.fault] }];
+    const edit = (file, content, note) => [{ cmd: `nano ${file}`, note }, { run: api => api.fill('#ed-text', content, { instant: true }) }, { run: api => api.click('#ed-save') }];
+    if (V.fault === 'scp') { s.push({ cmd: 'cat iam/scp-region-guard.json', note: 'Only us-east-1 is approved, and the bucket lives there anyway. The fix is our region, not the guardrail.' }, ...edit('.github/workflows/deploy.yml', workflow(V, 'us-east-1'), 'Deploy to the approved region.')); }
+    if (V.fault === 'trust') {
+      s.push({ cmd: 'aws iam get-role-policy --role-name deploy-pulse --policy-name deploy' }, { cmd: 'aws iam get-role --role-name deploy-pulse', note: 'And the trust says repo:contoso/*: any repository in the org can assume this role.' });
+      s.push(...edit('iam/deploy-policy.json', J(deployDoc(true, false)), 'Add only s3:PutObject on releases/*.'), { cmd: 'aws iam put-role-policy --role-name deploy-pulse --policy-name deploy --policy-document file://iam/deploy-policy.json' });
+      s.push(...edit('iam/trust-policy.json', J(trustDoc(false)), 'Pin the trust to this repository and environment.'), { cmd: 'aws iam update-assume-role-policy --role-name deploy-pulse --policy-document file://iam/trust-policy.json' });
+    }
+    if (V.fault === 'kms') {
+      s.push({ cmd: 'aws s3api get-bucket-policy --bucket contoso-pulse-releases', note: 'RequireKmsEncryption denies any PutObject without SSE-KMS.' });
+      s.push(...edit('scripts/deploy.sh', deploySh(V, true), 'Upload with the release key.'));
+      s.push({ cmd: 'gh workflow run deploy.yml', note: 'Now KMS: the role may not use the key.' });
+      s.push(...edit('iam/deploy-policy.json', J(deployDoc(true, true)), 'Allow kms:GenerateDataKey on that one key.'), { cmd: 'aws iam put-role-policy --role-name deploy-pulse --policy-name deploy --policy-document file://iam/deploy-policy.json' });
+    }
+    if (V.fault === 'fic') {
+      s.push({ cmd: `az identity federated-credential list --identity-name ${AZ.id} --resource-group ${AZ.rg}` });
+      s.push({ cmd: `az identity federated-credential update --name gh-pulse --identity-name ${AZ.id} --resource-group ${AZ.rg} --subject ${SUB}`, note: 'Exact subject for this repo and environment.' });
+      s.push({ cmd: 'gh workflow run deploy.yml', note: 'Login works; the upload fails: no data-plane role on stpulsereleases.' });
+      s.push({ cmd: `az role assignment list --assignee ${AZ.clientId} --all -o table`, note: 'Blob Data Contributor is on stpulsedev, the dev account.' });
+      s.push({ cmd: `az role assignment create --assignee ${AZ.clientId} --role "Storage Blob Data Contributor" --scope ${AZ_SCOPE_OK}/blobServices/default/containers/releases`, note: 'Data role on the releases container only.' });
+    }
+    if (V.fault === 'wif') {
+      s.push({ cmd: 'gcloud iam workload-identity-pools providers describe github --workload-identity-pool=github-pool --location=global' });
+      s.push({ cmd: `gcloud iam workload-identity-pools providers update-oidc github --workload-identity-pool=github-pool --location=global --attribute-condition="assertion.repository == 'contoso/pulse' && assertion.ref == 'refs/heads/main'"`, note: 'Pin the repository and the branch we deploy from now.' });
+      s.push({ cmd: 'gh workflow run deploy.yml', note: 'Federation works; the upload gets 403 storage.objects.create.' });
+      s.push({ cmd: `gcloud storage buckets get-iam-policy gs://${BUCKET}`, note: 'Only objectViewer.' });
+      s.push({ cmd: `gcloud storage buckets add-iam-policy-binding gs://${BUCKET} --member=serviceAccount:${GCP.sa} --role=roles/storage.objectCreator`, note: 'Create objects in this bucket only.' });
+    }
+    s.push({ cmd: 'gh workflow run deploy.yml', note: 'Deploy succeeds.' }, { cmd: 'gh workflow run deploy.yml -R contoso/marketing-site', note: 'And another repository is still denied.' });
+    return s;
+  }
+
+  const TICKETS = { aws: '"The Pulse deploy fails with AccessDenied since we moved the workflow to the new template. Fix it, least privilege only (no admin roles), and make sure only Pulse\'s production pipeline can deploy." (platform lead)', azure: '"Since we moved the deploy job into the production environment, Azure login fails, and we suspect the upload permission is wrong too. Least privilege only." (platform lead)', gcp: '"Deploys stopped when we switched from the release branch to main. Get Pulse deploying again, least privilege, and keep other repos out." (platform lead)' };
+  const cfg = { user: 'ruben', home: HOME, host: 'iam-ops01', ip: '10.0.0.8', adminIp: '10.0.0.2', extra: lab => Object.assign(I.shell(lab, { home: HOME, user: 'ruben', onRaw: (st, line) => { if (/^(cat|less|more|grep|head)\b.*(iam\/|deploy\.yml)/.test(line.trim())) st.flags.inspected = true; } }), { aws: { raw: true, desc: 'AWS CLI (subset)', run: a => aws(lab.state, a._pos) }, az: { raw: true, desc: 'Azure CLI (subset)', run: a => az(lab.state, a._pos) }, gcloud: { raw: true, desc: 'Google Cloud CLI (subset)', run: a => gcloud(lab.state, a._pos) }, gh: { raw: true, desc: 'GitHub CLI: gh workflow run deploy.yml [-R contoso/marketing-site]', run: a => gh(lab.state, a._pos) } }) };
+
+  let lab;
+  lab = Lab({
+    id: 'cloud-iam-denied-lab', dialect: 'bash', variants: 5, termTitle: 'ruben@iam-ops01 — ~/pulse',
+    prompt: st => `ruben@iam-ops01:${st.cwd === HOME ? '~' : st.cwd.replace(HOME, '~')}$ `,
+    banner: 'Ubuntu 24.04.1 LTS · aws-cli 2.22 · azure-cli 2.67 · gcloud 503.0 · gh 2.63\n\nType "help" for the commands. Start with: cat README.md && gh workflow run deploy.yml\n',
+    createState, commands: lab => L.commands(lab, cfg),
+    render: st => { $('#trace').textContent = st.trace; },
+    onReset: st => { document.getElementById('ed-panel').hidden = true; $('#wo-title').textContent = `INC-32011 · Pulse deploy denied (${{ aws: 'AWS', azure: 'Azure', gcp: 'GCP' }[st.V.cloud]})`; $('#wo-text').innerHTML = TICKETS[st.V.cloud]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Reproduce the failure and read the exact error.', check: st => st.runs.length > 0 || 'Run the deploy: gh workflow run deploy.yml', hints: ['The error names the action, the resource and often the layer that denied it.', 'Read the README first: it lists the useful CLI commands.', '<code>gh workflow run deploy.yml</code>'] },
+      { text: 'Inspect the configuration of the layer that decides, with the cloud CLI.', check: st => st.flags.inspected || 'Look at the policy/configuration the error points to (get/list/describe).',
+        hints: ['Explicit deny (SCP or resource policy) beats any allow. "No identity-based policy allows" means the role lacks the permission. Federation errors happen before any permission is checked.', st => ({ scp: 'The deny comes from a service control policy: read iam/scp-region-guard.json and compare with the workflow\'s region.', trust: 'Read the role\'s inline policy, and while you are there its trust policy.', kms: 'Read the bucket policy, then think about KMS.', fic: 'Compare the federated credential subject with the token subject in the error.', wif: 'Describe the provider and read its attribute condition.' })[st.V.fault], st => ({ scp: '<code>cat iam/scp-region-guard.json</code> and <code>cat .github/workflows/deploy.yml</code>.', trust: '<code>aws iam get-role-policy --role-name deploy-pulse --policy-name deploy</code>, <code>aws iam get-role --role-name deploy-pulse</code>', kms: '<code>aws s3api get-bucket-policy --bucket contoso-pulse-releases</code>', fic: `<code>az identity federated-credential list --identity-name ${AZ.id} --resource-group ${AZ.rg}</code>`, wif: '<code>gcloud iam workload-identity-pools providers describe github --workload-identity-pool=github-pool --location=global</code>' })[st.V.fault]] },
+      { text: 'Fix it with least privilege (no admin roles, no wildcards, guardrails intact) and get a green deploy.', check: st => deployOk(st),
+        hints: [st => ({ scp: 'You can\'t (and shouldn\'t) change the SCP: deploy where it is allowed.', trust: 'Two changes: add exactly s3:PutObject on the releases prefix, and pin the trust policy\'s sub.', kms: 'Comply with the bucket: upload with SSE-KMS and the release key, then allow the role to use that key.', fic: 'Fix the subject, then give a data-plane role (Storage Blob Data Contributor) on the right storage account or container. Owner/Contributor don\'t grant blob data access.', wif: 'Fix the condition for main (keeping the repository check), then grant objectCreator on the bucket only.' })[st.V.fault], 'After each change run the deploy again and read the evaluation panel.', st => ({ scp: 'In <code>.github/workflows/deploy.yml</code> set <code>AWS_REGION: us-east-1</code>, then <code>gh workflow run deploy.yml</code>.', trust: 'deploy-policy.json: Action <code>["s3:GetObject","s3:PutObject"]</code> on <code>arn:aws:s3:::contoso-pulse-releases/releases/*</code> → put-role-policy; trust-policy.json: <code>StringEquals</code> sub <code>repo:contoso/pulse:environment:production</code> → update-assume-role-policy.', kms: 'deploy.sh: add <code>--sse aws:kms --sse-kms-key-id alias/pulse-releases</code>; deploy-policy.json: add <code>kms:GenerateDataKey</code> on the key ARN (README) → put-role-policy.', fic: `<code>az identity federated-credential update --name gh-pulse --identity-name ${AZ.id} --resource-group ${AZ.rg} --subject ${SUB}</code>, then <code>az role assignment create --assignee ${AZ.clientId} --role "Storage Blob Data Contributor" --scope ${AZ_SCOPE_OK}/blobServices/default/containers/releases</code>.`, wif: `<code>gcloud iam workload-identity-pools providers update-oidc github --workload-identity-pool=github-pool --location=global --attribute-condition="assertion.repository == 'contoso/pulse' && assertion.ref == 'refs/heads/main'"</code>, then <code>gcloud storage buckets add-iam-policy-binding gs://${BUCKET} --member=serviceAccount:${GCP.sa} --role=roles/storage.objectCreator</code>.` })[st.V.fault]] },
+      { text: 'Prove the boundary: the same deploy from <code>contoso/marketing-site</code> is denied.', check: st => otherDenied(st),
+        hints: ['Least privilege also means the right people (here, pipelines) and nobody else.', 'Run the deploy as the other repository after your final change.', '<code>gh workflow run deploy.yml -R contoso/marketing-site</code>'] }
+    ],
+    solution,
+    debrief: [
+      { title: 'Read the deny reason', text: '"Explicit deny in a service control policy", "in a resource-based policy", "no identity-based policy allows": each points at a different layer and owner. Federation errors (AssumeRole, AADSTS700213, attribute condition) happen before permissions are checked.' },
+      { title: 'Explicit deny wins', text: 'No identity permission, not even AdministratorAccess, overrides an SCP or a bucket-policy deny. Comply with the guardrail (region, encryption) or ask its owner for a reviewed exception.' },
+      { title: 'Federation trust is your perimeter', text: 'With OIDC, the <code>sub</code> claim decides which pipeline gets in. <code>repo:contoso/*</code> lets every repository in the org deploy; pin repo and environment (or branch).' },
+      { title: 'Control plane vs data plane', text: 'In Azure, Owner/Contributor manage resources but can\'t read or write blobs; Storage Blob Data roles can. In GCP, prefer bucket-level objectCreator to project-level roles.' },
+      { title: 'Smallest grant that works', text: 'Name the action and the resource (s3:PutObject on releases/*, kms:GenerateDataKey on one key, objectCreator on one bucket), then prove that what should be denied still is.' }
+    ]
+  });
+  L.attachEditor(lab);
+})();
+</script>
+</body>
+</html>

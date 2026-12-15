@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: SAML SSO is broken — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .sm-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .sm-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .sm-grid { display: grid; grid-template-columns: 170px 1fr; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .sm-grid input[type=text], .sm-grid select { width: 100%; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+  .sm-grid input[readonly] { background: var(--surface); color: var(--muted); }
+  .sm-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .sm-row select { width: auto; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .sm-result { margin-top: 10px; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--border); font-size: 13px; }
+  .sm-result.ok { border-color: var(--success); } .sm-result.bad { border-color: var(--danger); }
+  .sm-trace { font-family: var(--mono); font-size: 12px; border: 1px solid var(--border); border-radius: 6px; }
+  .sm-trace div.r { display: flex; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--border); align-items: center; }
+  .sm-trace div.r:last-child { border-bottom: 0; }
+  .sm-trace .u { flex: 1; word-break: break-all; }
+  .sm-xml { font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-all; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 340px; overflow: auto; margin-top: 8px; }
+  .sm-certs { font-size: 12px; width: 100%; border-collapse: collapse; } .sm-certs td, .sm-certs th { padding: 3px 4px; border-bottom: 1px solid var(--border); text-align: left; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 24</div>
+    <h1>Lab: SAML SSO is broken</h1>
+    <p>After a change, users can't sign in to ExpenseHub with Contoso SSO. Capture the SAML messages, decode them, find which check fails, and fix it on the side where it really belongs, without weakening security.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~12 min</span><span class="pill">SAML 2.0 · IdP and SP config · certificates</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> SP-initiated SAML SSO end to end, reading an AuthnRequest and a signed SAMLResponse, and the checks an SP runs (signature against the trusted certificate, Destination/ACS, Audience, NameID to user matching). It also shows which side (IdP or SP) owns each setting, and why "turn off signature validation" is never the fix.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="sm-card">
+          <h3>Browser · ExpenseHub sign-in</h3>
+          <div class="sm-row" style="margin-top:0"><span style="font-size:13px">Test user:</span><select id="tu"><option value="ana">Ana López</option><option value="luis">Luis Ortega</option></select><button class="btn primary" id="signin" type="button">Sign in with Contoso SSO</button></div>
+          <div id="result"></div>
+        </div>
+
+        <div class="sm-card">
+          <h3>SAML tracer (browser extension)</h3>
+          <div class="sm-trace" id="trace"></div>
+          <div id="xml-view"></div>
+          <div class="sm-row"><span style="font-size:13px">Which check fails?</span><select id="diag"><option value="">— diagnosis —</option><option value="signature">Signature: SP doesn't trust the signing certificate</option><option value="audience">Audience / ACS URL doesn't match the app</option><option value="nameid">NameID: user can't be matched in the app</option><option value="clock">Clock skew / expired assertion</option><option value="attrs">Missing attribute (group/role) claims</option></select></div>
+        </div>
+
+        <div class="sm-card">
+          <h3>Contoso Identity (IdP) · Enterprise app "ExpenseHub" · SAML</h3>
+          <div class="sm-grid">
+            <label for="idp-entity">Identifier (Entity ID)</label><input type="text" id="idp-entity" />
+            <label for="idp-acs">Reply URL (ACS URL)</label><input type="text" id="idp-acs" />
+            <label for="idp-nameid">NameID source attribute</label><select id="idp-nameid"><option value="upn">user.userprincipalname</option><option value="mail">user.mail</option><option value="emp">user.employeeid</option></select>
+            <label for="idp-fmt">NameID format</label><select id="idp-fmt"><option value="unspecified">Unspecified</option><option value="emailAddress">Email address</option><option value="persistent">Persistent</option></select>
+          </div>
+          <div style="margin-top:10px;font-size:13px"><b>SAML signing certificates</b></div>
+          <table class="sm-certs" id="idp-certs"></table>
+          <div class="sm-row"><button class="btn" id="idp-dl" type="button">Download active certificate (Base64)</button><button class="btn primary" id="idp-save" type="button">Save IdP settings</button><span id="idp-msg" style="font-size:12px"></span></div>
+        </div>
+
+        <div class="sm-card">
+          <h3>ExpenseHub admin (SP) · Security › Single sign-on</h3>
+          <div class="sm-grid">
+            <label>SP Entity ID</label><input type="text" id="sp-entity" readonly />
+            <label>ACS URL</label><input type="text" id="sp-acs" readonly />
+            <label for="sp-cert">IdP signing certificate</label><select id="sp-cert"></select>
+            <label for="sp-signed">Require signed responses</label><span><input type="checkbox" id="sp-signed" /> <span class="muted" style="font-size:12px">validate the signature against the certificate above</span></span>
+            <label for="sp-skew">Allowed clock skew</label><select id="sp-skew"><option value="60">60 s</option><option value="180">180 s</option><option value="300">300 s</option><option value="3600">3600 s</option></select>
+            <label>Match users by</label><span style="font-size:13px">NameID = user's email address</span>
+          </div>
+          <div class="sm-row"><button class="btn primary" id="sp-save" type="button">Save SP settings</button><span id="sp-msg" style="font-size:12px"></span></div>
+        </div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel">
+          <h3>Ticket INC-31207</h3>
+          <p style="font-size:14px" id="wo-text"></p>
+        </div>
+        <div class="panel">
+          <h3>Objectives</h3>
+          <ol id="lab-objectives" class="obj-list"></ol>
+        </div>
+        <div class="panel">
+          <h3>Downloads</h3>
+          <div id="downloads" style="font-size:12px"></div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 24 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/iam-sim.js"></script>
+<script>
+(function () {
+  const I = IamSim, esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const IDP = 'https://sts.contoso-identity.example/7f3c2a91', SSO = IDP + '/saml2';
+  const OLDH = 'https://expenses.contoso.com', NEWH = 'https://contoso.expensehub.app';
+  const CERT = { old: { th: '41C7E2A95B0D3F18C6A47E92D05B3A6F1C8E7D24', from: '2023-12-12', to: '2026-12-12' }, cur: { th: '7B12D9E04F6A35C81E29B07D4A6C35F98E10B2C6', from: '2025-03-01', to: '2028-03-01' }, new: { th: '9F3A6C1E80B47D25E93A1C06F4B8D72E5A09C3F1', from: '2026-12-10', to: '2029-12-10' } };
+  const USERS = { ana: { name: 'Ana López', mail: 'ana.lopez@contoso.com', upn: 'alopez@corp.contoso.com', emp: '10288' }, luis: { name: 'Luis Ortega', mail: 'luis.ortega@contoso.com', upn: 'lortega@corp.contoso.com', emp: '10412' } };
+  const VARIANTS = [{ fault: 'signature' }, { fault: 'audience' }, { fault: 'nameid' }];
+  const cert64 = k => { let s = 'MIIC8DCCAdigAwIBAgIQ' + I.b64(CERT[k].th + k + 'ContosoIdentitySAMLSigning').replace(/=/g, ''); while (s.length < 120) s += I.b64(s.slice(-30)).replace(/=/g, ''); return s.slice(0, 116) + '…'; };
+
+  function createState(v) {
+    const V = VARIANTS[v]; const h = V.fault === 'audience' ? NEWH : OLDH;
+    return { v, V, flags: {}, trace: [], open: null, decoded: false, result: null, downloads: [], success: {},
+      idp: { entity: OLDH + '/saml/metadata', acs: OLDH + '/saml/acs', nameid: V.fault === 'nameid' ? 'upn' : 'mail', fmt: V.fault === 'nameid' ? 'unspecified' : 'emailAddress', certs: V.fault === 'signature' ? [['new', 'Active'], ['old', 'Inactive (expires 2026-12-12)']] : [['cur', 'Active']] },
+      sp: { entity: h + '/saml/metadata', acs: h + '/saml/acs', cert: V.fault === 'signature' ? 'old' : 'cur', signed: true, skew: 180 } };
+  }
+  const activeCert = st => st.idp.certs.find(c => c[1] === 'Active')[0];
+
+  // ------------------------------------------------------------------ SAML messages
+  const id = (st, p) => '_' + I.hex(p + st.trace.length + st.v, 32).toLowerCase();
+  function authn(st) {
+    return `<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"\n    xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"\n    ID="${id(st, 'req')}" Version="2.0"\n    IssueInstant="2026-12-13T19:22:41Z"\n    Destination="${SSO}"\n    AssertionConsumerServiceURL="${st.sp.acs}"\n    ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST">\n  <saml:Issuer>${st.sp.entity}</saml:Issuer>\n  <samlp:NameIDPolicy Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress" AllowCreate="true"/>\n</samlp:AuthnRequest>`;
+  }
+  function response(st, u) {
+    const nid = USERS[u][st.idp.nameid]; const fmt = { unspecified: 'urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified', emailAddress: 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress', persistent: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent' }[st.idp.fmt];
+    const aid = id(st, 'as');
+    return `<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"\n    ID="${id(st, 'res')}" Version="2.0" IssueInstant="2026-12-13T19:22:43Z"\n    Destination="${st.sp.acs}" InResponseTo="${id(st, 'req')}">\n  <saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">${IDP}/</saml:Issuer>\n  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>\n  <saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${aid}" IssueInstant="2026-12-13T19:22:43Z" Version="2.0">\n    <saml:Issuer>${IDP}/</saml:Issuer>\n    <ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">\n      <ds:SignedInfo>\n        <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>\n        <ds:Reference URI="#${aid}"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>${I.b64(I.hex(aid, 32)).slice(0, 44)}</ds:DigestValue></ds:Reference>\n      </ds:SignedInfo>\n      <ds:SignatureValue>${I.b64(I.hex(aid + 'sig', 60)).slice(0, 64)}…</ds:SignatureValue>\n      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>${cert64(activeCert(st))}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>\n    </ds:Signature>\n    <saml:Subject>\n      <saml:NameID Format="${fmt}">${nid}</saml:NameID>\n      <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">\n        <saml:SubjectConfirmationData NotOnOrAfter="2026-12-13T19:27:43Z" Recipient="${st.sp.acs}" InResponseTo="${id(st, 'req')}"/>\n      </saml:SubjectConfirmation>\n    </saml:Subject>\n    <saml:Conditions NotBefore="2026-12-13T19:17:43Z" NotOnOrAfter="2026-12-13T20:22:43Z">\n      <saml:AudienceRestriction><saml:Audience>${st.idp.entity}</saml:Audience></saml:AudienceRestriction>\n    </saml:Conditions>\n    <saml:AttributeStatement>\n      <saml:Attribute Name="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress"><saml:AttributeValue>${USERS[u].mail}</saml:AttributeValue></saml:Attribute>\n      <saml:Attribute Name="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name"><saml:AttributeValue>${USERS[u].upn}</saml:AttributeValue></saml:Attribute>\n      <saml:Attribute Name="displayname"><saml:AttributeValue>${USERS[u].name}</saml:AttributeValue></saml:Attribute>\n    </saml:AttributeStatement>\n    <saml:AuthnStatement AuthnInstant="2026-12-13T19:22:40Z" SessionIndex="${aid}"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>\n  </saml:Assertion>\n</samlp:Response>`;
+  }
+  const cfgKey = st => JSON.stringify([st.idp, st.sp]);
+  function evaluate(st, u) {
+    const trace = [{ dir: '→ IdP', method: 'GET', url: SSO + '?SAMLRequest=' + encodeURIComponent(I.b64(authn(st)).slice(0, 48)) + '…&RelayState=%2Freports', kind: 'SAMLRequest', xml: authn(st) }];
+    if (st.idp.acs.replace(/\/$/, '') !== st.sp.acs) return { trace, ok: false, where: 'idp', msg: `<b>Contoso Identity · Sorry, but we're having trouble signing you in.</b><br>IDP50011: The redirect URI '${esc(st.sp.acs)}' specified in the request does not match the redirect URIs configured for the application 'ExpenseHub'.` };
+    const xml = response(st, u); trace.push({ dir: '→ SP', method: 'POST', url: st.sp.acs, kind: 'SAMLResponse', xml, cert: activeCert(st) });
+    if (st.sp.signed && st.sp.cert !== activeCert(st)) return { trace, ok: false, where: 'sp', msg: '<b>ExpenseHub · Single sign-on failed</b><br>Invalid SAML response: signature validation failed. The response was signed with a certificate that is not trusted for this identity provider. (error SAML-SIG-02)' };
+    if (st.idp.entity.replace(/\/$/, '') !== st.sp.entity) return { trace, ok: false, where: 'sp', msg: `<b>ExpenseHub · Single sign-on failed</b><br>Invalid SAML response: audience restriction not met. Expected '${esc(st.sp.entity)}', got '${esc(st.idp.entity)}'. (error SAML-AUD-01)` };
+    const nid = USERS[u][st.idp.nameid];
+    if (nid !== USERS[u].mail) return { trace, ok: false, where: 'sp', msg: `<b>ExpenseHub · We couldn't find your account</b><br>No ExpenseHub user matches NameID '${esc(nid)}'. Users are matched by email address. (error SAML-USR-04)` };
+    return { trace, ok: true, msg: `<b>ExpenseHub</b> · Welcome back, ${esc(USERS[u].name)}. <span class="muted">Reports › My expenses</span>` };
+  }
+
+  // ------------------------------------------------------------------ render
+  function render(st) {
+    const r = st.result; $('#result').innerHTML = r ? `<div class="sm-result ${r.ok ? 'ok' : 'bad'}">${r.msg}</div>` : '';
+    $('#trace').innerHTML = st.trace.length ? st.trace.map((t, i) => `<div class="r"><span>${t.method}</span><span class="u">${esc(t.url.length > 90 ? t.url.slice(0, 90) + '…' : t.url)}</span><b>${t.kind}</b><button type="button" class="btn" style="padding:2px 8px;font-size:12px" id="view-${i}" data-i="${i}">${st.open === i ? 'Hide' : 'View'}</button></div>`).join('') : '<div class="r muted">No traffic captured yet. Sign in to capture the SAML messages.</div>';
+    const t = st.open !== null ? st.trace[st.open] : null;
+    if (!t) $('#xml-view').innerHTML = '';
+    else { const b64 = I.b64(t.xml); $('#xml-view').innerHTML = `<div class="sm-row"><span style="font-size:12px" class="muted">${t.kind} (${t.kind === 'SAMLRequest' ? 'deflated, ' : ''}base64): ${esc(b64.slice(0, 60))}…</span><button type="button" class="btn" id="decode" style="padding:2px 8px;font-size:12px">${st.decodedOpen ? 'Show raw' : 'Decode'}</button></div>` + (st.decodedOpen ? `<div class="sm-xml">${esc(t.xml)}</div>${t.cert ? `<div class="muted" style="font-size:12px;margin-top:4px">Certificate in &lt;ds:X509Certificate&gt;: SHA-1 thumbprint <code>${CERT[t.cert].th}</code></div>` : ''}` : ''); }
+    $('#idp-certs').innerHTML = '<tr><th>Thumbprint (SHA-1)</th><th>Valid</th><th>Status</th></tr>' + st.idp.certs.map(([k, s]) => `<tr><td><code>${CERT[k].th.slice(0, 16)}…</code></td><td>${CERT[k].from} → ${CERT[k].to}</td><td>${s}</td></tr>`).join('');
+    $('#downloads').innerHTML = st.downloads.length ? st.downloads.map(k => `<div>📄 ExpenseHub-${CERT[k].th.slice(0, 6)}.cer <span class="muted">(${CERT[k].th.slice(0, 16)}…)</span></div>`).join('') : '<span class="muted">Nothing downloaded.</span>';
+    const sel = $('#sp-cert'); const keep = st.sp.cert; const opts = [...new Set([st.sp.cert, ...st.downloads])];
+    sel.innerHTML = opts.map(k => `<option value="${k}">${k === st.sp.cert ? 'Current: ' : 'Upload ExpenseHub-' + CERT[k].th.slice(0, 6) + '.cer: '}${CERT[k].th.slice(0, 16)}… (expires ${CERT[k].to})</option>`).join(''); if (st.pendingCert && opts.includes(st.pendingCert)) sel.value = st.pendingCert; else sel.value = keep;
+  }
+  function fillForms(st) {
+    $('#idp-entity').value = st.idp.entity; $('#idp-acs').value = st.idp.acs; $('#idp-nameid').value = st.idp.nameid; $('#idp-fmt').value = st.idp.fmt;
+    $('#sp-entity').value = st.sp.entity; $('#sp-acs').value = st.sp.acs; $('#sp-signed').checked = st.sp.signed; $('#sp-skew').value = String(st.sp.skew);
+    $('#diag').value = ''; $('#idp-msg').textContent = ''; $('#sp-msg').textContent = ''; $('#tu').value = 'ana';
+  }
+
+  // ------------------------------------------------------------------ checks
+  function fixed(st) {
+    const V = st.V;
+    if (V.fault === 'signature') { if (st.sp.cert !== activeCert(st)) return 'The SP still trusts the old certificate, not the one the IdP signs with now.'; }
+    if (V.fault === 'audience') { if (st.idp.acs.replace(/\/$/, '') !== st.sp.acs) return 'The IdP\'s Reply URL doesn\'t match the app\'s new ACS URL.'; if (st.idp.entity.replace(/\/$/, '') !== st.sp.entity) return 'The IdP still issues assertions for the old Identifier (audience).'; }
+    if (V.fault === 'nameid') { if (st.idp.nameid !== 'mail') return 'The IdP still sends a NameID the app can\'t match (it matches by email).'; }
+    if (!st.sp.signed) return 'Signature validation is off: anyone could forge a SAML response. Turn it back on.';
+    if (st.sp.skew > 300) return 'Clock skew of an hour lets old or replayed assertions in. Keep it at 300 s or less.';
+    return true;
+  }
+  const penalties = st => [st.flags.insecure && 'disabled signature validation', st.flags.skew && 'a one-hour clock skew'].filter(Boolean);
+  const CAUSE = { signature: 'signature', audience: 'audience', nameid: 'nameid' };
+
+  let lab;
+  lab = Lab({
+    id: 'saml-sso-lab', variants: 3, terminal: null, createState, render,
+    onReset: st => { fillForms(st); $('#wo-text').innerHTML = { signature: '"Nobody can sign in to ExpenseHub with SSO since this morning. Identity did their planned yearly maintenance on Thursday." (finance ops)', audience: '"ExpenseHub moved to its new address (contoso.expensehub.app) last night, and now SSO fails for everyone." (finance ops)', nameid: '"After the IdP migration, ExpenseHub says it can\'t find our accounts when we sign in with SSO." (finance ops)' }[st.V.fault]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Reproduce it and capture the SAML exchange: open a message in the tracer and decode it.', check: st => st.decoded || (st.trace.length ? 'Open a captured message (View) and Decode it.' : 'Sign in as a test user to capture the SAML messages.'),
+        hints: ['SAML travels through the browser: the AuthnRequest goes to the IdP, the signed SAMLResponse is POSTed back to the app\'s ACS URL.', 'Sign in, then View the last message in the tracer and press Decode. Compare its values with both configs.', 'Click "Sign in with Contoso SSO", then View → Decode on the SAMLResponse (or the SAMLRequest if the IdP refused).'] },
+      { text: 'Name the check that fails.', check: st => !$('#diag').value ? 'Choose a diagnosis in the tracer.' : $('#diag').value === CAUSE[st.V.fault] || 'That doesn\'t match the error and the decoded message. Which value differs between what was sent and what the receiver expects?',
+        hints: ['Read the error page together with the decoded XML: certificate, Destination/Recipient, Audience and NameID.', st => ({ signature: 'Compare the thumbprint of the certificate in the response with the one the SP trusts.', audience: 'Compare the ACS URL and Entity ID in the AuthnRequest with the IdP\'s Reply URL and Identifier.', nameid: 'Look at the NameID value and how ExpenseHub matches users.' })[st.V.fault], st => ({ signature: 'Signature: the SP doesn\'t trust the new signing certificate.', audience: 'Audience / ACS URL doesn\'t match the app.', nameid: 'NameID: the user can\'t be matched.' })[st.V.fault]] },
+      { text: 'Fix it on the side that owns the setting, keeping signature validation on and the clock skew tight.', check: st => fixed(st),
+        hints: ['The IdP owns what it sends (Identifier, Reply URL, NameID, signing cert); the SP owns what it trusts (which certificate, its own URLs).', st => ({ signature: 'The IdP rotated its signing certificate. The SP must trust the new one.', audience: 'The app\'s URLs are correct for its new address; the IdP registration still has the old ones.', nameid: 'The app matches users by email; the IdP sends the UPN.' })[st.V.fault], st => ({ signature: 'IdP: "Download active certificate", then SP: choose the uploaded ExpenseHub-9F3A6C.cer and Save SP settings.', audience: `IdP: Identifier <code>${NEWH}/saml/metadata</code>, Reply URL <code>${NEWH}/saml/acs</code>, then Save IdP settings.`, nameid: 'IdP: NameID source <code>user.mail</code>, format Email address, then Save IdP settings.' })[st.V.fault]] },
+      { text: 'Both test users (Ana and Luis) sign in successfully with the final configuration.', check: st => { if (fixed(st) !== true) return 'Fix the configuration first.'; const miss = Object.keys(USERS).filter(u => st.success[u] !== cfgKey(st)); return !miss.length || `Sign in again as ${miss.map(u => USERS[u].name).join(' and ')} with the final settings.`; },
+        hints: ['Test every change: SSO problems are often per-user (attributes, matching).', 'Pick each test user and sign in.', 'Select Ana López → Sign in, then Luis Ortega → Sign in.'] }
+    ],
+    solution(st) {
+      const V = st.V; const sign = u => [{ run: api => api.fill('#tu', u) }, { run: api => api.click('#signin') }];
+      const last = () => (V.fault === 'audience' ? 0 : 1);
+      const s = [{ note: 'Reproduce it as a test user.', run: api => api.click('#signin') }, { note: 'Open the last captured message.', run: api => api.click('#view-' + last()) }, { note: { signature: 'The response is signed with the certificate 9F3A6C… (the new one); ExpenseHub trusts 41C7E2… (the old one, expired yesterday).', audience: 'The IdP refused before sending a response: the AuthnRequest asks for ACS https://contoso.expensehub.app/saml/acs, but the IdP only knows the old URLs.', nameid: 'NameID is alopez@corp.contoso.com (the UPN), but ExpenseHub matches by email.' }[V.fault], run: api => api.click('#decode') }, { run: api => api.fill('#diag', CAUSE[V.fault]) }];
+      if (V.fault === 'signature') s.push({ note: 'Get the active certificate from the IdP…', run: api => api.click('#idp-dl') }, { note: '…and make the SP trust it. Signature validation stays on.', run: api => api.fill('#sp-cert', 'new') }, { run: api => api.click('#sp-save') });
+      if (V.fault === 'audience') s.push({ note: 'Update the IdP registration to the app\'s new address.', run: api => api.fill('#idp-entity', NEWH + '/saml/metadata') }, { run: api => api.fill('#idp-acs', NEWH + '/saml/acs') }, { run: api => api.click('#idp-save') });
+      if (V.fault === 'nameid') s.push({ note: 'Send the email as NameID, as the app expects.', run: api => api.fill('#idp-nameid', 'mail') }, { run: api => api.fill('#idp-fmt', 'emailAddress') }, { run: api => api.click('#idp-save') });
+      s.push(...sign('ana'), { note: 'Ana is in. Now the second user.', run: api => api.fill('#tu', 'luis') }, { run: api => api.click('#signin') });
+      return s;
+    },
+    debrief: [
+      { title: 'Follow the browser', text: 'In SP-initiated SSO the AuthnRequest and the SAMLResponse both pass through the browser, so a SAML tracer shows exactly what each side sent. Decode before you change anything.' },
+      { title: 'Who owns what', text: 'The IdP owns what it asserts (Identifier/audience, Reply URL, NameID and claims, signing key). The SP owns what it trusts (the IdP certificate, its own Entity ID and ACS). Fix the side that is wrong.' },
+      { title: 'Certificate rotation', text: 'IdPs rotate signing certificates. Every SP must be given the new certificate (or read federation metadata automatically) before it becomes active. Track expiry dates and app owners.' },
+      { title: 'Audience and ACS', text: 'When an app changes URL, its Entity ID and ACS URL change too. The IdP registration must change with them, or the IdP refuses the request (reply URL) or the SP rejects the assertion (audience).' },
+      { title: 'NameID is the join key', text: 'The SP matches the NameID to an account. Sending UPN when the app matches by email fails even though authentication worked. Agree on the attribute at onboarding.' },
+      { title: 'Never weaken validation', text: 'Turning off signature checks or allowing an hour of clock skew makes the error go away and lets forged or replayed assertions in.' }
+    ]
+  });
+
+  // ------------------------------------------------------------------ wiring
+  const S = () => lab.state; const upd = fn => e => { lab.touch && lab.touch(); fn(S(), e); lab.refresh(); };
+  $('#signin').addEventListener('click', upd(st => { const u = $('#tu').value; const r = evaluate(st, u); st.trace = r.trace; st.open = null; st.decodedOpen = false; st.result = r; if (r.ok) st.success[u] = cfgKey(st); }));
+  $('#trace').addEventListener('click', upd((st, e) => { const b = e.target.closest('button[data-i]'); if (!b) return; const i = +b.dataset.i; st.open = st.open === i ? null : i; st.decodedOpen = false; }));
+  $('#xml-view').addEventListener('click', upd((st, e) => { if (e.target.id !== 'decode') return; st.decodedOpen = !st.decodedOpen; if (st.decodedOpen) st.decoded = true; }));
+  $('#diag').addEventListener('change', upd(() => {}));
+  $('#sp-cert').addEventListener('change', upd(st => { st.pendingCert = $('#sp-cert').value; }));
+  $('#idp-dl').addEventListener('click', upd(st => { const k = activeCert(st); if (!st.downloads.includes(k)) st.downloads.push(k); $('#idp-msg').textContent = 'Downloaded ExpenseHub-' + CERT[k].th.slice(0, 6) + '.cer'; }));
+  $('#idp-save').addEventListener('click', upd(st => { st.idp.entity = $('#idp-entity').value.trim(); st.idp.acs = $('#idp-acs').value.trim(); st.idp.nameid = $('#idp-nameid').value; st.idp.fmt = $('#idp-fmt').value; $('#idp-msg').innerHTML = '<span class="ok-t">Saved. Changes can take a minute to apply.</span>'; }));
+  $('#sp-save').addEventListener('click', upd(st => { st.sp.cert = $('#sp-cert').value; st.pendingCert = null; st.sp.signed = $('#sp-signed').checked; st.sp.skew = +$('#sp-skew').value; if (!st.sp.signed) st.flags.insecure = true; if (st.sp.skew > 300) st.flags.skew = true; $('#sp-msg').innerHTML = st.sp.signed ? '<span class="ok-t">SSO settings saved.</span>' : '<span class="bad-t">Saved. Warning: unsigned responses will be accepted.</span>'; }));
+})();
+</script>
+</body>
+</html>

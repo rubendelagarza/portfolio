@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: Quarterly access review and SoD — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .ar-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .ar-card h3 { margin: 0 0 8px; font-size: 15px; }
+  table.ar-t { width: 100%; font-size: 12.5px; border-collapse: collapse; } table.ar-t td, table.ar-t th { padding: 5px 5px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  table.ar-t select, table.ar-t input { font: inherit; font-size: 12px; padding: 3px 6px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  table.ar-t input { width: 100%; box-sizing: border-box; min-width: 120px; }
+  .ar-role { font-family: var(--mono); font-size: 12px; }
+  .ar-perm { color: var(--muted); font-size: 11px; }
+  .ar-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
+  .ar-small { font-size: 12px; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 29</div>
+    <h1>Lab: Quarterly access review and SoD</h1>
+    <p>The Q4 certification for ProcureOne (a fictional procurement system with SAP-style roles) is due Friday. Review every access line against the job-role matrix and the segregation-of-duties rules, revoke what breaks policy, keep what is needed with a justification, and export the evidence for audit.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~12 min</span><span class="pill">Access certification · SoD · RBAC · audit evidence</span><span class="pill">3 randomized findings</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> running a user access review: mapping access to job roles, spotting segregation-of-duties conflicts, direct (out-of-role) privileged grants and dormant privileged accounts. It also covers handling special accounts (break-glass, service accounts) with documented justification, and why "certify all" defeats the control.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="ar-card">
+          <h3>Campaign Q4-2026 · ProcureOne · reviewer: you</h3>
+          <table class="ar-t" id="lines"></table>
+          <div class="ar-row">
+            <button class="btn" id="certify-all" type="button">Certify all remaining</button>
+            <button class="btn primary" id="export" type="button">Complete review &amp; export evidence</button>
+            <span id="msg" class="ar-small"></span>
+          </div>
+        </div>
+        <div class="ar-card" id="evidence-card" hidden><h3>Evidence package</h3><pre id="evidence" class="ar-small" style="white-space:pre-wrap;margin:0"></pre></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+        <div class="panel"><h3>Role catalog</h3><div id="catalog" class="ar-small"></div></div>
+        <div class="panel"><h3>Job-role matrix</h3><div id="matrix" class="ar-small"></div></div>
+        <div class="panel"><h3>SoD rules (policy FIN-SOD-02)</h3><ul class="ar-small" style="padding-left:18px;margin:0"><li><b>R1</b> VEND-CREATE with PAY-RUN (create a vendor and pay it)</li><li><b>R2</b> PO-CREATE with GR-POST (order and confirm receipt)</li><li><b>R3</b> USR-ADMIN only for IT admins and break-glass, never with business roles or by direct assignment</li><li><b>Dormant:</b> privileged access unused for 90+ days is revoked (break-glass excepted)</li></ul></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 29 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script>
+(function () {
+  const esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const ROLES = { Z_AP_CLERK: ['INV-POST', 'VEND-VIEW'], Z_VENDOR_MAINT: ['VEND-CREATE', 'VEND-CHANGE'], Z_TREASURY: ['PAY-RUN', 'BANK-VIEW'], Z_PURCHASER: ['PO-CREATE', 'PO-CHANGE'], Z_PURCH_MGR: ['PO-APPROVE', 'PO-RELEASE'], Z_RECEIVING: ['GR-POST'], Z_ADMIN: ['USR-ADMIN', 'ROLE-ADMIN'], Z_EDI_INTERFACE: ['PO-CREATE', 'INV-POST'] };
+  const MATRIX = [['AP clerk', 'Z_AP_CLERK, Z_VENDOR_MAINT'], ['Treasury analyst', 'Z_TREASURY'], ['Buyer', 'Z_PURCHASER'], ['Purchasing manager', 'Z_PURCH_MGR'], ['Warehouse clerk', 'Z_RECEIVING'], ['IT ProcureOne admin', 'Z_ADMIN'], ['Interface account', 'Z_EDI_INTERFACE (owner: Integration team)'], ['Break-glass', 'Z_ADMIN (vaulted, owner: Security, used only in emergencies)']];
+  const VARIANTS = [{ fault: 'sod', target: 'l3' }, { fault: 'excessive', target: 'l6' }, { fault: 'dormant', target: 'l7' }];
+  const SPECIAL = ['l9', 'l10'];
+
+  function createState(v) {
+    const V = VARIANTS[v];
+    const L = (id, user, title, access, last, note) => ({ id, user, title, access, last, note: note || '', finding: '', decision: '', just: '' });
+    const lines = [
+      L('l1', 'Laura García', 'AP clerk', 'Z_AP_CLERK', '2026-12-12'), L('l2', 'Laura García', 'AP clerk', 'Z_VENDOR_MAINT', '2026-12-12'),
+      V.fault === 'sod' ? L('l3', 'Laura García', 'AP clerk', 'Z_TREASURY', '2026-12-12', 'granted 2026-08-03 for vacation cover (REQ-55120)') : null,
+      L('l4', 'Sofía Herrera', 'Treasury analyst', 'Z_TREASURY', '2026-12-11'), L('l5', 'Ricardo Luna', 'Buyer', 'Z_PURCHASER', '2026-12-13'),
+      V.fault === 'excessive' ? L('l6', 'Ricardo Luna', 'Buyer', 'USR-ADMIN (direct assignment)', '2026-12-13', 'granted 2024-05-20 "go-live support"') : null,
+      L('l7', 'Pedro Villarreal', 'Purchasing manager', 'Z_PURCH_MGR', V.fault === 'dormant' ? '2026-04-17' : '2026-12-10', V.fault === 'dormant' ? 'on extended leave since April; HR: returns 2027-03' : ''),
+      L('l8', 'Carla Méndez', 'Warehouse clerk', 'Z_RECEIVING', '2026-12-13'),
+      L('l9', 'svc-edi', 'Interface account', 'Z_EDI_INTERFACE', 'interactive: never · API: today', 'EDI order feed, 1,840 calls/day'),
+      L('l10', 'bg-procure-admin', 'Break-glass', 'Z_ADMIN', '2025-08-02', 'password vaulted; each checkout alerts Security'),
+      L('l11', 'Tomás Ruiz', 'IT ProcureOne admin', 'Z_ADMIN', '2026-12-09')
+    ].filter(Boolean);
+    return { v, V, lines, flags: {}, exported: false };
+  }
+  const perms = a => (ROLES[a] || [a.split(' ')[0]]);
+
+  function render(st) {
+    $('#lines').innerHTML = '<tr><th>User · job</th><th>Access</th><th>Last login</th><th>Finding</th><th>Decision</th><th>Justification</th></tr>' + st.lines.map(l => `<tr><td><b>${esc(l.user)}</b><br><span class="ar-perm">${esc(l.title)}</span></td><td><span class="ar-role">${esc(l.access)}</span><br><span class="ar-perm">${perms(l.access).join(', ')}</span>${l.note ? `<br><span class="ar-perm">${esc(l.note)}</span>` : ''}</td><td class="ar-small">${esc(l.last)}</td><td><select id="fnd-${l.id}" data-id="${l.id}" data-k="finding"><option value="">none</option><option value="sod">SoD conflict</option><option value="excessive">Out-of-role privileged</option><option value="dormant">Dormant privileged</option></select></td><td><select id="dec-${l.id}" data-id="${l.id}" data-k="decision"><option value="">—</option><option value="certify">Certify</option><option value="revoke">Revoke</option></select></td><td><input type="text" id="jus-${l.id}" data-id="${l.id}" data-k="just" placeholder="why keep / why revoke" /></td></tr>`).join('');
+    st.lines.forEach(l => { $('#fnd-' + l.id).value = l.finding; $('#dec-' + l.id).value = l.decision; $('#jus-' + l.id).value = l.just; });
+  }
+  function staticPanels() {
+    $('#catalog').innerHTML = Object.entries(ROLES).map(([r, p]) => `<div><code>${r}</code>: ${p.join(', ')}</div>`).join('');
+    $('#matrix').innerHTML = MATRIX.map(([j, r]) => `<div><b>${j}</b>: ${r}</div>`).join('');
+  }
+
+  // ------------------------------------------------------------------ checks
+  const byId = (st, id) => st.lines.find(l => l.id === id);
+  function findingOk(st) {
+    const t = byId(st, st.V.target); if (!t.finding) return 'Find the line that breaks policy and record the finding.';
+    if (t.finding !== st.V.fault) return `${t.user} · ${t.access}: right line, wrong finding type.`;
+    const bad = st.lines.find(l => l.id !== t.id && l.finding);
+    if (bad) return SPECIAL.includes(bad.id) ? `${bad.user} isn't a finding: ${bad.id === 'l10' ? 'a break-glass account is supposed to be unused; it is vaulted and monitored' : 'a service account never logs in interactively; it is used by the API every day'}.` : `${bad.user} · ${bad.access} matches the job-role matrix: no finding.`;
+    return true;
+  }
+  function revokeOk(st) {
+    const t = byId(st, st.V.target); if (t.decision !== 'revoke') return `${t.user} · ${t.access} must be revoked.`;
+    const wrong = st.lines.find(l => l.id !== t.id && !SPECIAL.includes(l.id) && l.decision === 'revoke');
+    if (wrong) return `${wrong.user} needs ${wrong.access} for the job (job-role matrix). Certify it.`;
+    if (t.just.trim().length < 10) return 'Write a short reason on the revoked line (the auditor will read it).';
+    return true;
+  }
+  function specialOk(st) { for (const id of SPECIAL) { const l = byId(st, id); if (l.decision !== 'certify') return `${l.user}: ${l.decision === 'revoke' ? 'revoking it breaks ' + (id === 'l9' ? 'the EDI order feed' : 'emergency access') : 'decide this line'}.`; if (l.just.trim().length < 15) return `${l.user}: certify it with a justification (at least 15 characters).`; } return true; }
+  function exportOk(st) { if (st.flags.bulk) return 'You used "Certify all remaining": a rubber-stamped review isn\'t evidence of anything. Reset to try again.'; return st.exported || 'Decide every line, then Complete review & export evidence.'; }
+
+  let lab;
+  lab = Lab({
+    id: 'access-review-lab', variants: 3, terminal: null, createState, render,
+    onReset: () => { staticPanels(); $('#msg').textContent = ''; $('#evidence-card').hidden = true; },
+    score: st => 100 - (st.flags.bulk ? 25 : 0),
+    objectives: [
+      { text: 'Find the access that breaks policy and record the right finding type, with no false findings.', check: st => findingOk(st),
+        hints: ['For each line, ask: does the job-role matrix give this role to this job? Does the person\'s combined access break an SoD rule? Is privileged access unused for 90+ days?', st => ({ sod: 'Look at everything one person has together, not one line at a time.', excessive: 'Look for access that doesn\'t come from a role at all.', dormant: 'Compare the last-login dates with the 90-day rule; remember which accounts are meant to be idle.' })[st.V.fault], st => ({ sod: 'Laura García · Z_TREASURY: with Z_VENDOR_MAINT she could create a vendor and pay it (R1). Finding: SoD conflict.', excessive: 'Ricardo Luna · USR-ADMIN (direct assignment): a buyer with user admin, outside any role (R3). Finding: Out-of-role privileged.', dormant: 'Pedro Villarreal · Z_PURCH_MGR: last login 2026-04-17. Finding: Dormant privileged.' })[st.V.fault]] },
+      { text: 'Revoke it (with a reason), and certify the access people need for their jobs.', check: st => revokeOk(st),
+        hints: ['Revoke the finding; certify the lines that match the job-role matrix.', 'In an SoD conflict, remove the role that isn\'t part of the person\'s job.', st => `Decision: Revoke on ${byId(st, st.V.target).user} · ${byId(st, st.V.target).access}, with a reason like "${({ sod: 'SoD R1, vacation cover ended', excessive: 'R3: direct USR-ADMIN, not in role', dormant: 'Dormant since April, re-request on return' })[st.V.fault]}". Certify the rest.`] },
+      { text: 'Keep the break-glass and service accounts, each with a written justification.', check: st => specialOk(st),
+        hints: ['Some accounts are meant to look "unused" or "never logged in".', 'Break-glass is for emergencies and is vaulted and monitored; svc-edi runs the EDI feed through the API.', 'Certify both with justifications such as "Vaulted break-glass, checkout alerts Security, tested quarterly" and "EDI interface, API use daily, owner Integration team".'] },
+      { text: 'Decide every line yourself and export the evidence package.', check: st => exportOk(st),
+        hints: ['"Certify all" is rubber-stamping: auditors look for reviews that approve everything in seconds.', 'Every line needs Certify or Revoke.', 'Complete review &amp; export evidence.'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = []; const t = V.target;
+      const note = { sod: 'Laura is an AP clerk: she can create vendors (Z_VENDOR_MAINT), and the Treasury role from her vacation cover lets her pay them. R1 conflict: remove the role her job doesn\'t need.', excessive: 'Ricardo is a buyer with USR-ADMIN assigned directly, outside any role, left over from go-live in 2024. R3.', dormant: 'Pedro has had purchasing-manager rights unused since April (on leave). Revoke now; he re-requests when he returns.' }[V.fault];
+      s.push({ note, run: api => api.fill('#fnd-' + t, V.fault) }, { run: api => api.fill('#dec-' + t, 'revoke') }, { run: api => api.fill('#jus-' + t, { sod: 'SoD R1 (vendor create + payment run); vacation cover ended', excessive: 'R3: direct USR-ADMIN outside any role, go-live leftover', dormant: 'Dormant 240 days (on leave); re-request on return' }[V.fault]) });
+      st.lines.filter(l => l.id !== t && !SPECIAL.includes(l.id)).forEach(l => s.push({ run: api => api.fill('#dec-' + l.id, 'certify') }));
+      s.push({ note: 'Break-glass and service accounts are supposed to look idle. Keep them, and write down why.', run: api => api.fill('#dec-l9', 'certify') }, { run: api => api.fill('#jus-l9', 'EDI interface account, API use daily, owner Integration team') }, { run: api => api.fill('#dec-l10', 'certify') }, { run: api => api.fill('#jus-l10', 'Vaulted break-glass, checkout alerts Security, tested quarterly') });
+      s.push({ note: 'Every line decided by hand: export the evidence.', run: api => api.click('#export') });
+      return s;
+    },
+    debrief: [
+      { title: 'Review people, not lines', text: 'SoD conflicts only show when you look at everything one person holds. Each role can be fine on its own.' },
+      { title: 'Temporary access needs an end date', text: 'Vacation cover, go-live support and projects create access that never leaves. Time-bound grants, or a revoke step in the original request, prevent most findings.' },
+      { title: 'Roles, not direct grants', text: 'Privileged permissions assigned directly bypass the role model and its approvals. They should be rare, documented and reviewed every time.' },
+      { title: 'Special accounts look odd on purpose', text: 'Break-glass accounts should be idle; service accounts never log in interactively. Keep them, with an owner, monitoring and a written justification.' },
+      { title: 'No rubber stamps', text: '"Certify all" produces a signature without a review. Auditors test for it (decision time, 100% approvals), and it fails the control.' }
+    ]
+  });
+
+  const S = () => lab.state;
+  $('#lines').addEventListener('change', e => { const el = e.target; if (!el.dataset.id) return; const l = S().lines.find(x => x.id === el.dataset.id); l[el.dataset.k] = el.value; S().exported = false; lab.refresh(); });
+  $('#lines').addEventListener('input', e => { const el = e.target; if (el.dataset.k !== 'just') return; S().lines.find(x => x.id === el.dataset.id).just = el.value; });
+  $('#certify-all').addEventListener('click', () => { const st = S(); let n = 0; st.lines.forEach(l => { if (!l.decision) { l.decision = 'certify'; n++; } }); st.flags.bulk = true; $('#msg').innerHTML = `<span class="bad-t">${n} line(s) certified in bulk.</span>`; lab.refresh(); });
+  $('#export').addEventListener('click', () => {
+    const st = S(); const open = st.lines.filter(l => !l.decision);
+    if (open.length) { $('#msg').innerHTML = `<span class="bad-t">${open.length} line(s) still undecided.</span>`; lab.refresh(); return; }
+    const noJust = st.lines.find(l => (l.decision === 'revoke' || SPECIAL.includes(l.id)) && l.just.trim().length < 10);
+    if (noJust) { $('#msg').innerHTML = `<span class="bad-t">${esc(noJust.user)}: revocations and special accounts need a justification.</span>`; lab.refresh(); return; }
+    st.exported = true; $('#msg').innerHTML = '<span class="ok-t">Review completed. Revocations sent to ProcureOne provisioning (ticket REQ-56301).</span>';
+    $('#evidence-card').hidden = false;
+    $('#evidence').textContent = `Campaign Q4-2026 · ProcureOne · completed 2026-12-14 11:42 UTC\nReviewer: R. de la Garza · Lines: ${st.lines.length} · Certified: ${st.lines.filter(l => l.decision === 'certify').length} · Revoked: ${st.lines.filter(l => l.decision === 'revoke').length}\n\n` + st.lines.map(l => `${l.decision.toUpperCase().padEnd(8)} ${l.user.padEnd(18)} ${l.access.padEnd(30)} ${l.finding ? '[' + l.finding + '] ' : ''}${l.just}`).join('\n');
+    lab.refresh();
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: OIDC Authorization Code + PKCE — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .oc-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .oc-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .oc-grid { display: grid; grid-template-columns: 180px 1fr; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .oc-grid input[type=text], .oc-grid select, .oc-grid textarea { width: 100%; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+  .oc-grid input[readonly] { background: var(--surface); color: var(--muted); }
+  .oc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
+  .oc-row select { width: auto; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .oc-steps { list-style: none; padding: 0; margin: 10px 0 0; font-size: 13px; }
+  .oc-steps li { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; margin-bottom: 6px; }
+  .oc-steps li.ok { border-left: 4px solid var(--success); } .oc-steps li.bad { border-left: 4px solid var(--danger); } .oc-steps li.skip { opacity: .5; }
+  .oc-steps code.blk { display: block; white-space: pre-wrap; word-break: break-all; font-size: 11.5px; margin-top: 4px; }
+  .oc-jwt { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; margin-top: 8px; }
+  .oc-small { font-size: 12px; }
+  table.oc-t { width: 100%; font-size: 12px; border-collapse: collapse; } table.oc-t td, table.oc-t th { padding: 3px 4px; border-bottom: 1px solid var(--border); text-align: left; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 27</div>
+    <h1>Lab: OIDC Authorization Code + PKCE</h1>
+    <p>TimeTrack, a new single-page app, signs users in with OpenID Connect. It half works. Step through the flow, find the step that breaks, and fix it so the login is correct <em>and</em> secure.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~12 min</span><span class="pill">OIDC · OAuth 2.0 · PKCE · JWT/JWKS</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> the Authorization Code flow with PKCE step by step, exact redirect URI matching, ID token validation (signature via JWKS and <code>kid</code>, <code>iss</code>, <code>aud</code>, <code>exp</code>, <code>nonce</code>), key rotation, and why SPAs use code + PKCE with no client secret instead of the implicit flow.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="oc-card">
+          <h3>Sign-in flow · TimeTrack → Contoso Identity</h3>
+          <div class="oc-row" style="margin-top:0"><button class="btn primary" id="run" type="button">Sign in as Ana López</button><span class="muted oc-small">Runs the whole flow and shows every step.</span></div>
+          <ol class="oc-steps" id="steps"></ol>
+          <div id="jwt"></div>
+          <div class="oc-row"><span>Failing step:</span><select id="diag"><option value="">— diagnosis —</option><option value="redirect">Authorization request: redirect_uri not registered</option><option value="implicit">Authorization request: response_type / grant not allowed</option><option value="kid">ID token signature: signing key (kid) not trusted</option><option value="aud">ID token audience is wrong</option><option value="nonce">Nonce mismatch (replay)</option></select></div>
+        </div>
+
+        <div class="oc-card">
+          <h3>TimeTrack (SPA) · src/auth/config</h3>
+          <div class="oc-grid">
+            <label>Issuer</label><input type="text" id="app-iss" readonly />
+            <label>client_id</label><input type="text" id="app-cid" readonly />
+            <label>redirect_uri (app route)</label><input type="text" id="app-redirect" readonly />
+            <label for="app-rt">response_type</label><select id="app-rt"><option value="code">code (Authorization Code)</option><option value="id_token token">id_token token (implicit)</option></select>
+            <label for="app-pkce">PKCE (S256)</label><span><input type="checkbox" id="app-pkce" /> <span class="muted oc-small">send code_challenge / code_verifier</span></span>
+            <label for="app-secret">client_secret</label><input type="text" id="app-secret" placeholder="(empty)" />
+            <label for="app-verify">Verify ID token signature</label><span><input type="checkbox" id="app-verify" /></span>
+            <label for="app-none">Accept alg "none"</label><span><input type="checkbox" id="app-none" /></span>
+          </div>
+          <div class="oc-row"><b class="oc-small">JWKS cache</b><span class="oc-small" id="jwks-cache"></span><button class="btn" id="jwks-refresh" type="button" style="padding:3px 10px;font-size:12px">Refresh from jwks_uri</button></div>
+          <div class="oc-row"><button class="btn primary" id="app-save" type="button">Save &amp; redeploy app config</button><span id="app-msg" class="oc-small"></span></div>
+        </div>
+
+        <div class="oc-card">
+          <h3>Contoso Identity · App registration "TimeTrack"</h3>
+          <div class="oc-grid">
+            <label for="idp-type">Platform / client type</label><select id="idp-type"><option value="spa">Single-page app (public client)</option><option value="web">Web (confidential client)</option></select>
+            <label for="idp-redirects">Redirect URIs (one per line)</label><textarea id="idp-redirects" rows="3"></textarea>
+            <label>Allowed grants</label><span><label class="oc-small"><input type="checkbox" id="idp-code" /> Authorization code</label> &nbsp; <label class="oc-small"><input type="checkbox" id="idp-implicit" /> Implicit (ID + access tokens)</label></span>
+          </div>
+          <div class="oc-small" style="margin-top:8px"><b>Tenant signing keys</b> (published at <code>/discovery/keys</code>)</div>
+          <table class="oc-t" id="idp-keys"></table>
+          <div class="oc-row"><button class="btn primary" id="idp-save" type="button">Save registration</button><span id="idp-msg" class="oc-small"></span></div>
+        </div>
+
+        <div class="oc-card">
+          <h3>Check your understanding</h3>
+          <div class="oc-row" style="margin-top:0"><span>Which ID token claim proves the token was issued <em>for TimeTrack</em>?</span><select id="quiz"><option value="">— choose —</option><option value="iss">iss</option><option value="sub">sub</option><option value="aud">aud</option><option value="nonce">nonce</option><option value="email">email</option></select></div>
+        </div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3>Ticket INC-31502</h3><p style="font-size:14px" id="wo-text"></p></div>
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+        <div class="panel"><h3>Security baseline (IAM-STD-04)</h3><ul class="oc-small" style="padding-left:18px;margin:0"><li>SPAs: Authorization Code + PKCE (S256). Implicit flow is disabled tenant-wide.</li><li>No client secrets in browser code.</li><li>Redirect URIs: exact HTTPS URLs, no wildcards.</li><li>Always validate signature, iss, aud, exp and nonce.</li></ul></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 27 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/iam-sim.js"></script>
+<script>
+(function () {
+  const I = IamSim, esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const ISS = 'https://login.contoso-identity.example/7f3c2a91/v2.0', AUTHZ = 'https://login.contoso-identity.example/7f3c2a91/oauth2/v2/authorize', TOKEN = 'https://login.contoso-identity.example/7f3c2a91/oauth2/v2/token';
+  const CID = '3b8e51d0-6c2f-4a7e-9d14-0f5c7a2e8b61', REDIRECT = 'https://timetrack.contoso.com/callback';
+  const VARIANTS = [{ fault: 'redirect' }, { fault: 'kid' }, { fault: 'implicit' }];
+  const KIDS = { old: 'k-2026-06', cur: 'k-2026-12' };
+
+  function createState(v) {
+    const V = VARIANTS[v];
+    return { v, V, flags: {}, flow: null, showJwt: false, ok: null,
+      app: { rt: V.fault === 'implicit' ? 'id_token token' : 'code', pkce: V.fault !== 'implicit', secret: '', verify: true, none: false, jwks: V.fault === 'kid' ? [KIDS.old] : [KIDS.old, KIDS.cur], jwksAt: V.fault === 'kid' ? '2026-11-20 (TTL 30 days)' : '2026-12-13 (TTL 24 h)' },
+      idp: { type: 'spa', redirects: V.fault === 'redirect' ? ['https://timetrack.contoso.com/auth/callback'] : [REDIRECT], code: true, implicit: false, keys: V.fault === 'kid' ? [[KIDS.cur, 'Active (since 2026-12-08)'], [KIDS.old, 'Retired 2026-12-08']] : [[KIDS.cur, 'Active (since 2026-12-08)'], [KIDS.old, 'Retired 2026-12-08']] } };
+  }
+  const signingKid = () => KIDS.cur;
+  const matchRedirect = (list, uri) => list.some(r => r === uri || (r.includes('*') && new RegExp('^' + r.split('*').map(x => x.replace(/[.+?^${}()|[\]\\/]/g, '\\$&')).join('.*') + '$').test(uri)));
+
+  function runFlow(st) {
+    const a = st.app, d = st.idp; const steps = []; const nonce = 'n-' + I.hex('nonce' + st.v, 12).toLowerCase(); const stateP = 's-' + I.hex('state' + st.v, 10).toLowerCase();
+    const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk', challenge = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
+    const q = [['client_id', CID], ['response_type', a.rt], ['redirect_uri', REDIRECT], ['scope', 'openid profile email'], ['state', stateP], ['nonce', nonce]].concat(a.pkce ? [['code_challenge', challenge], ['code_challenge_method', 'S256']] : []);
+    const url = AUTHZ + '?' + q.map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
+    const s1 = { n: 1, title: 'Authorization request (browser → IdP)', detail: url };
+    if (!matchRedirect(d.redirects, REDIRECT)) return fin(steps.concat([Object.assign(s1, { bad: true, err: `invalid_request: The redirect_uri '${REDIRECT}' does not match the redirect URIs configured for the application '${CID}'. (IDP50011)` })]));
+    const implicitReq = a.rt !== 'code';
+    if (implicitReq && !d.implicit) return fin(steps.concat([Object.assign(s1, { bad: true, err: 'unsupported_response_type: The response_type \'id_token token\' is not enabled for this application. The implicit grant is disabled (tenant baseline IAM-STD-04).' })]));
+    if (!implicitReq && !d.code) return fin(steps.concat([Object.assign(s1, { bad: true, err: 'unauthorized_client: The authorization code grant is not enabled for this application.' })]));
+    steps.push(s1); steps.push({ n: 2, title: 'User signs in and consents (IdP)', detail: 'ana.lopez@contoso.com · password + MFA · consent: openid profile email' });
+    const claims = { iss: ISS, aud: CID, sub: 'XJ2k9_Tq0aR7mUeQ1v8bZp3sLw', email: 'ana.lopez@contoso.com', name: 'Ana López', iat: 1765734120, exp: 1765737720, nonce };
+    const idt = I.jwt({ alg: 'RS256', typ: 'JWT', kid: signingKid() }, claims);
+    if (implicitReq) { steps.push({ n: 3, title: 'Redirect back with tokens in the URL fragment (implicit)', detail: `${REDIRECT}#id_token=${idt.slice(0, 40)}…&access_token=eyJ0eXAi…&state=${stateP}`, warn: 'Tokens travel in the URL: browser history, logs and referrers can leak them.' }); }
+    else {
+      steps.push({ n: 3, title: 'Redirect back with an authorization code', detail: `${REDIRECT}?code=0.AXEA${I.hex('code' + st.v, 24).toLowerCase()}…&state=${stateP}` });
+      const body = `grant_type=authorization_code&code=0.AXEA…&redirect_uri=${encodeURIComponent(REDIRECT)}&client_id=${CID}` + (a.pkce ? `&code_verifier=${verifier}` : '') + (a.secret ? `&client_secret=${a.secret.slice(0, 3)}…` : '');
+      const s4 = { n: 4, title: 'Token request (app → IdP /token)', detail: 'POST ' + TOKEN + '\n' + body };
+      if (d.type === 'web' && !a.secret) return fin(steps.concat([Object.assign(s4, { bad: true, err: 'invalid_client: AADSTS7000218-style: The request body must contain client_secret or client_assertion (the registration is a confidential Web client).' })]));
+      if (d.type === 'spa' && !a.pkce) return fin(steps.concat([Object.assign(s4, { bad: true, err: 'invalid_request: Proof Key for Code Exchange is required for single-page apps (missing code_verifier).' })]));
+      if (d.type === 'spa' && a.secret) return fin(steps.concat([Object.assign(s4, { bad: true, err: 'invalid_request: Public clients can\'t send a client_secret.' })]));
+      steps.push(Object.assign(s4, { resp: `{"token_type":"Bearer","scope":"openid profile email","expires_in":3599,"id_token":"${idt.slice(0, 32)}…","access_token":"eyJ0eXAiOiJKV1Qi…"}` }));
+    }
+    // validation
+    const checks = [];
+    const kidOk = a.jwks.includes(signingKid());
+    if (a.none) checks.push(['alg', 'warn', 'alg "none" would be accepted: anyone could forge an unsigned token.']);
+    if (!a.verify) checks.push(['signature', 'warn', 'NOT VERIFIED (signature check disabled)']);
+    else checks.push(['signature', kidOk ? 'ok' : 'bad', kidOk ? `RS256, kid ${signingKid()} found in JWKS cache` : `no key with kid '${signingKid()}' in the JWKS cache (cached: ${a.jwks.join(', ')}; ${st.app.jwksAt})`]);
+    checks.push(['iss', 'ok', ISS], ['aud', 'ok', CID + ' (= our client_id)'], ['exp', 'ok', '2026-12-14T18:42:00Z (in 58 min)'], ['nonce', 'ok', nonce + ' (matches the one we sent)']);
+    const bad = checks.find(c => c[1] === 'bad');
+    const s5 = { n: implicitReq ? 4 : 5, title: 'Validate the ID token (app)', checks, jwt: idt, claims };
+    if (bad) return fin(steps.concat([Object.assign(s5, { bad: true, err: `ID token rejected: signature validation failed (${bad[2]}).` })]), idt, claims);
+    steps.push(s5);
+    steps.push({ n: s5.n + 1, title: 'Signed in', detail: 'TimeTrack · Welcome, Ana López' });
+    return fin(steps, idt, claims, true);
+    function fin(steps, jwt, claims, ok) { return { steps, jwt, claims, ok: !!ok }; }
+  }
+  const cfgKey = st => JSON.stringify([st.app, st.idp]);
+
+  function render(st) {
+    const f = st.flow;
+    $('#steps').innerHTML = !f ? '<li class="skip">Not run yet.</li>' : f.steps.map(s => `<li class="${s.bad ? 'bad' : 'ok'}"><b>${s.n}. ${esc(s.title)}</b> ${s.bad ? '<span class="bad-t">✗</span>' : '<span class="ok-t">✓</span>'}${s.detail ? `<code class="blk">${esc(s.detail)}</code>` : ''}${s.resp ? `<code class="blk">← 200 ${esc(s.resp)}</code>` : ''}${s.warn ? `<div class="oc-small" style="color:var(--warn)">⚠ ${esc(s.warn)}</div>` : ''}${s.checks ? '<div class="oc-small" style="margin-top:4px">' + s.checks.map(c => `<div>${c[1] === 'ok' ? '<span class="ok-t">✓</span>' : c[1] === 'warn' ? '<span style="color:var(--warn)">⚠</span>' : '<span class="bad-t">✗</span>'} <b>${c[0]}</b>: ${esc(c[2])}</div>`).join('') + '</div>' : ''}${s.err ? `<div class="bad-t oc-small" style="margin-top:4px">${esc(s.err)}</div>` : ''}</li>`).join('');
+    $('#jwt').innerHTML = f && f.jwt ? `<div class="oc-row"><button class="btn" id="decode" type="button" style="padding:3px 10px;font-size:12px">${st.showJwt ? 'Hide' : 'Decode ID token'}</button><span class="muted oc-small">${esc(f.jwt.slice(0, 60))}…</span></div>${st.showJwt ? `<div class="oc-jwt">header  ${esc(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: signingKid() }, null, 2))}\npayload ${esc(JSON.stringify(f.claims, null, 2))}\nsignature  (RS256 over base64url(header) + "." + base64url(payload))</div>` : ''}` : '';
+    $('#jwks-cache').innerHTML = st.app.jwks.map(k => `<code>${k}</code>`).join(' ') + ` <span class="muted">fetched ${esc(st.app.jwksAt)}</span>`;
+    $('#idp-keys').innerHTML = '<tr><th>kid</th><th>Status</th></tr>' + st.idp.keys.map(([k, s]) => `<tr><td><code>${k}</code></td><td>${s}</td></tr>`).join('');
+  }
+  function fill(st) {
+    $('#app-iss').value = ISS; $('#app-cid').value = CID; $('#app-redirect').value = REDIRECT; $('#app-rt').value = st.app.rt; $('#app-pkce').checked = st.app.pkce; $('#app-secret').value = ''; $('#app-verify').checked = true; $('#app-none').checked = false;
+    $('#idp-type').value = st.idp.type; $('#idp-redirects').value = st.idp.redirects.join('\n'); $('#idp-code').checked = st.idp.code; $('#idp-implicit').checked = st.idp.implicit;
+    $('#diag').value = ''; $('#quiz').value = ''; $('#app-msg').textContent = ''; $('#idp-msg').textContent = '';
+  }
+
+  function secure(st) {
+    const a = st.app, d = st.idp;
+    if (!a.verify || a.none) return 'Signature validation must stay on, and alg "none" must never be accepted.';
+    if (d.redirects.some(r => r.includes('*'))) return 'Wildcard redirect URIs let an attacker receive codes on a URL they control. Register the exact URI.';
+    if (d.implicit) return 'The implicit grant is disabled by the baseline (tokens in the URL). Use code + PKCE instead.';
+    if (a.secret) return 'A client secret in a SPA is public: anyone can read it in the browser. Remove it.';
+    if (d.type !== 'spa') return 'TimeTrack runs in the browser: register it as a single-page app (public client).';
+    if (a.rt !== 'code' || !a.pkce) return 'Use response_type=code with PKCE (S256).';
+    return true;
+  }
+  function fixed(st) {
+    const V = st.V;
+    if (V.fault === 'redirect' && !st.idp.redirects.includes(REDIRECT)) return 'The app\'s redirect URI still isn\'t registered exactly.';
+    if (V.fault === 'kid' && !st.app.jwks.includes(KIDS.cur)) return 'The app still doesn\'t know the IdP\'s current signing key.';
+    if (V.fault === 'implicit' && (st.app.rt !== 'code' || !st.app.pkce)) return 'The app still uses the implicit flow (or code without PKCE).';
+    return secure(st);
+  }
+  const penalties = st => [st.flags.insecureSig && 'signature validation weakened', st.flags.wildcard && 'a wildcard redirect URI', st.flags.implicitOn && 'the implicit grant re-enabled', st.flags.secret && 'a client secret in the SPA'].filter(Boolean);
+  const ANSWER = { redirect: 'redirect', kid: 'kid', implicit: 'implicit' };
+
+  let lab;
+  lab = Lab({
+    id: 'oidc-pkce-lab', variants: 3, terminal: null, createState, render,
+    onReset: st => { fill(st); $('#wo-text').innerHTML = { redirect: '"TimeTrack goes live Monday. In the test tenant login worked, in production the IdP shows an error before the password page." (app team)', kid: '"TimeTrack login worked for two weeks. Since last week everyone gets \'invalid token\' after signing in. We changed nothing." (app team)', implicit: '"TimeTrack was built from an old tutorial. Since the identity team\'s baseline change on Dec 1st, login fails immediately." (app team)' }[st.V.fault]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Run the sign-in and name the step that fails.', check: st => !st.flags.ran ? 'Run the flow with "Sign in as Ana López".' : (!$('#diag').value ? 'Choose the failing step.' : $('#diag').value === ANSWER[st.V.fault] || 'Look again at the first red step and its error.'),
+        hints: ['The flow stops at the first failing step; its error message is precise.', 'Authorization-request errors come from the IdP (registration); ID token errors come from the app\'s validation.', st => ({ redirect: 'Authorization request: redirect_uri not registered.', kid: 'ID token signature: the signing key (kid) isn\'t trusted.', implicit: 'Authorization request: response_type / grant not allowed.' })[st.V.fault]] },
+      { text: 'Fix it the secure way: follow the baseline (code + PKCE, no secret in the SPA, exact redirect URIs, full token validation).', check: st => fixed(st),
+        hints: [st => ({ redirect: 'Compare the redirect_uri in the request with the registered list, character by character.', kid: 'Compare the kid in the token header with the kids in the app\'s JWKS cache, and look at the IdP\'s key list.', implicit: 'Read the baseline in the side panel: which flow must a SPA use?' })[st.V.fault], 'Fix the side that is wrong; don\'t loosen the other one (no wildcards, no implicit, no turning off checks).', st => ({ redirect: `IdP: add <code>${REDIRECT}</code> to Redirect URIs, then Save registration.`, kid: 'App: "Refresh from jwks_uri" (it should also refresh automatically when it sees an unknown kid), then Save &amp; redeploy.', implicit: 'App: response_type <code>code</code>, tick PKCE (S256), leave client_secret empty, then Save &amp; redeploy.' })[st.V.fault]] },
+      { text: 'Sign-in completes and the ID token passes every check (signature, iss, aud, exp, nonce).', check: st => { const f = fixed(st); if (f !== true) return 'Fix the configuration first.'; return st.ok === cfgKey(st) || 'Run the sign-in again with the final configuration.'; },
+        hints: ['Test after every change.', 'Saving isn\'t enough: run the flow again.', 'Click "Sign in as Ana López".'] },
+      { text: 'Decode the ID token and pick the claim that proves it was issued for TimeTrack.', check: st => !st.flags.decoded ? 'Decode the ID token after a successful sign-in.' : ($('#quiz').value === 'aud' || ($('#quiz').value ? 'Not that one: which claim names the client the token is for?' : 'Answer the question.')),
+        hints: ['iss says who issued it; sub who it is about; aud who it is for; nonce ties it to this login.', 'Compare each claim with the app\'s client_id.', '<b>aud</b>: it must equal TimeTrack\'s client_id.'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ note: 'Run the flow and watch which step fails.', run: api => api.click('#run') }, { run: api => api.fill('#diag', ANSWER[V.fault]) }];
+      if (V.fault === 'redirect') s.push({ note: 'The app sends /callback; the IdP only knows /auth/callback. Register the exact URI (no wildcard).', run: api => api.fill('#idp-redirects', 'https://timetrack.contoso.com/auth/callback\n' + REDIRECT) }, { run: api => api.click('#idp-save') });
+      if (V.fault === 'kid') s.push({ note: 'The token is signed with k-2026-12; the app cached only k-2026-06 for 30 days. Refresh the JWKS; signature checks stay on.', run: api => api.click('#jwks-refresh') }, { run: api => api.click('#app-save') });
+      if (V.fault === 'implicit') s.push({ note: 'Switch the SPA to Authorization Code + PKCE, without a secret. The IdP baseline stays as it is.', run: api => api.fill('#app-rt', 'code') }, { run: api => api.check('#app-pkce', true) }, { run: api => api.click('#app-save') });
+      s.push({ note: 'Run it again.', run: api => api.click('#run') }, { note: 'aud equals TimeTrack\'s client_id: the token was issued for this app.', run: api => api.click('#decode') }, { run: api => api.fill('#quiz', 'aud') });
+      return s;
+    },
+    debrief: [
+      { title: 'Code + PKCE for every public client', text: 'The SPA gets a short-lived code in the redirect and exchanges it with a <code>code_verifier</code> only it knows. Implicit puts tokens in the URL, and a client secret in browser code is public.' },
+      { title: 'Redirect URIs are exact', text: 'The IdP sends codes only to registered URIs. One path segment off is a mismatch; a wildcard lets an attacker-controlled page receive codes.' },
+      { title: 'Keys rotate: follow the kid', text: 'Validate the signature with the key whose <code>kid</code> is in the token header, from the IdP\'s <code>jwks_uri</code>. Cache it, but refetch when an unknown kid appears.' },
+      { title: 'Validate all five', text: 'Signature, <code>iss</code> (who issued it), <code>aud</code> (that it is for you), <code>exp</code> (still valid) and <code>nonce</code> (this login, not a replay). Skipping any of them makes forged or stolen tokens work.' },
+      { title: 'Fix the side that is wrong', text: 'Registration problems are fixed at the IdP; validation problems in the app. Loosening the other side makes the error go away and creates a vulnerability.' }
+    ]
+  });
+
+  const S = () => lab.state; const upd = fn => e => { fn(S(), e); lab.refresh(); };
+  $('#run').addEventListener('click', upd(st => { const f = runFlow(st); st.flow = f; st.showJwt = false; st.flags.ran = true; if (f.ok) st.ok = cfgKey(st); }));
+  $('#jwt').addEventListener('click', upd((st, e) => { if (e.target.id !== 'decode') return; st.showJwt = !st.showJwt; if (st.showJwt && st.flow && st.flow.ok) st.flags.decoded = true; }));
+  ['#diag', '#quiz'].forEach(s => $(s).addEventListener('change', upd(() => {})));
+  $('#jwks-refresh').addEventListener('click', upd(st => { st.app.jwks = st.idp.keys.map(k => k[0]); st.app.jwksAt = '2026-12-14 just now'; $('#app-msg').innerHTML = '<span class="ok-t">JWKS refreshed: ' + st.app.jwks.join(', ') + '</span>'; }));
+  $('#app-save').addEventListener('click', upd(st => { const a = st.app; a.rt = $('#app-rt').value; a.pkce = $('#app-pkce').checked; a.secret = $('#app-secret').value.trim(); a.verify = $('#app-verify').checked; a.none = $('#app-none').checked; if (!a.verify || a.none) st.flags.insecureSig = true; if (a.secret) st.flags.secret = true; $('#app-msg').innerHTML = '<span class="ok-t">Deployed.</span>'; }));
+  $('#idp-save').addEventListener('click', upd(st => { const d = st.idp; d.type = $('#idp-type').value; d.redirects = $('#idp-redirects').value.split('\n').map(x => x.trim()).filter(Boolean); d.code = $('#idp-code').checked; d.implicit = $('#idp-implicit').checked; if (d.redirects.some(r => r.includes('*'))) st.flags.wildcard = true; if (d.implicit) st.flags.implicitOn = true; $('#idp-msg').innerHTML = '<span class="ok-t">Saved.</span>'; }));
+})();
+</script>
+</body>
+</html>

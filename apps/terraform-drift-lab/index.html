@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: Terraform drift and a broken state — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 22</div>
+    <h1>Lab: Terraform drift and a broken state</h1>
+    <p>The production Terraform for <code>contoso-prod</code> no longer agrees with reality. Before anyone runs <code>apply</code>, find out why the plan looks wrong and bring code, state and the real infrastructure back in line, without destroying or downgrading anything in production.</p>
+    <div class="lab-meta"><span class="pill">Advanced</span><span class="pill">~15 min</span><span class="pill">Terraform · state · import · GCP</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> reading a plan before applying it (drift notes, <code>update</code> vs <code>must be replaced</code> vs <code>destroy</code>), deciding which side is right when code and reality disagree, and repairing state safely with <code>state mv</code> / <code>moved</code>, <code>import</code> and <code>force-unlock</code>.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div id="lab-terminal"></div>
+        <div id="editor-slot"></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel">
+          <h3 id="wo-title">Ticket</h3>
+          <p style="font-size:14px" id="wo-text"></p>
+          <p class="muted" style="font-size:12px;margin:0">Code in <code>~/infra</code> (edit with <code>nano</code>). Remote state in <code>gs://contoso-tfstate/prod</code>. The saved-plan flow works: <code>terraform plan -out=tfplan</code> then <code>terraform apply tfplan</code>.</p>
+        </div>
+        <div class="panel">
+          <h3>Objectives</h3>
+          <ol id="lab-objectives" class="obj-list"></ol>
+        </div>
+        <div class="panel">
+          <h3>Cloud console · contoso-prod</h3>
+          <div id="cloud-panel" style="font-size:12px"></div>
+        </div>
+        <div class="panel">
+          <h3>Terraform state</h3>
+          <div id="state-panel" style="font-size:12px"></div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 22 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/linux-sim.js"></script>
+<script>
+(function () {
+  const L = LinuxSim, { CmdError } = Lab, esc = Lab.util.esc;
+  const HOME = '/home/ruben', INFRA = HOME + '/infra', PROJ = 'contoso-prod';
+  const $ = s => document.querySelector(s);
+  document.getElementById('editor-slot').innerHTML = L.editorHtml();
+
+  const VARIANTS = [{ fault: 'drift' }, { fault: 'rename' }, { fault: 'lock' }];
+  const LOCK = { id: '1732197837583914', who: 'runner@gha-runner-7f9c', created: '2026-11-21 14:03:57.583914 +0000 UTC' };
+  const DBA = 'google_sql_database_instance.orders_db', DBB = 'google_sql_database_instance.orders';
+  const WEB = 'google_compute_instance.web', FW = 'google_compute_firewall.allow_iap_ssh', BKT = 'google_storage_bucket.assets';
+
+  // ------------------------------------------------------------------ resource types
+  const TYPES = {
+    google_compute_instance: { fn: ['name', 'zone'], id: a => `projects/${PROJ}/zones/${a.zone}/instances/${a.name}`, t: '45s' },
+    google_compute_firewall: { fn: ['name', 'network'], id: a => `projects/${PROJ}/global/firewalls/${a.name}`, t: '11s' },
+    google_sql_database_instance: { fn: ['name', 'region', 'database_version'], id: a => a.name, t: '6m31s' },
+    google_storage_bucket: { fn: ['name', 'location'], id: a => a.name, t: '2s' }
+  };
+
+  // ------------------------------------------------------------------ code
+  function mainTf(V, fixed) {
+    const web = V.fault === 'drift' && fixed ? 'e2-standard-4' : 'e2-medium';
+    const dbName = V.fault === 'rename' ? 'orders' : 'orders_db';
+    const prot = V.fault === 'rename' ? 'false # TODO: re-enable after the PG16 migration' : 'true';
+    let t = `terraform {
+  required_version = ">= 1.9"
+  backend "gcs" {
+    bucket = "contoso-tfstate"
+    prefix = "prod"
+  }
+}
+
+provider "google" {
+  project = "contoso-prod"
+  region  = "us-central1"
+}
+
+resource "google_compute_instance" "web" {
+  name         = "web-01"
+  machine_type = "${web}"
+  zone         = "us-central1-a"
+}
+
+resource "google_compute_firewall" "allow_iap_ssh" {
+  name          = "allow-iap-ssh"
+  network       = "prod-vpc"
+  source_ranges = ["35.235.240.0/20"]
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+}
+
+resource "google_sql_database_instance" "${dbName}" {
+  name                = "orders-prod"
+  region              = "us-central1"
+  database_version    = "POSTGRES_16"
+  deletion_protection = ${prot}
+  settings {
+    tier = "db-custom-2-7680"
+  }
+}
+`;
+    if (V.fault === 'lock') t += `
+# PR #219: bring the assets bucket under Terraform
+resource "google_storage_bucket" "assets" {
+  name     = "contoso-prod-assets"
+  location = "US"
+  versioning {
+    enabled = true
+  }
+}
+`;
+    if (fixed && V.fault === 'rename') t += `
+moved {
+  from = google_sql_database_instance.orders_db
+  to   = google_sql_database_instance.orders
+}
+`;
+    return t;
+  }
+
+  // ------------------------------------------------------------------ tiny HCL reader
+  function parseVal(raw, file, n) {
+    const v = raw.trim();
+    if (/^"[^"]*"$/.test(v)) return v.slice(1, -1);
+    if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v);
+    if (v === 'true' || v === 'false') return v === 'true';
+    if (/^\[.*\]$/.test(v)) { const inner = v.slice(1, -1).trim(); if (!inner) return []; return inner.split(',').map(x => x.trim()).filter(Boolean).map(x => { if (!/^"[^"]*"$/.test(x)) throw hclErr(file, n, 'Invalid expression', `Expected a quoted string in the list, got ${x}.`); return x.slice(1, -1); }); }
+    if (/^[a-z_][\w]*\.[a-z_][\w]*$/.test(v)) return { ref: v };
+    throw hclErr(file, n, 'Invalid expression', `Expected the start of an expression, but found "${v}".`);
+  }
+  function hclErr(file, n, title, detail) { return CmdError(`╷\n│ Error: ${title}\n│ \n│   on ${file} line ${n}:\n│ \n│ ${detail}\n╵`); }
+  function parseFile(text, file, out) {
+    const lines = text.split('\n'); let cur = null, skip = 0, prefix = [];
+    for (let i = 0; i < lines.length; i++) {
+      const n = i + 1; let l = lines[i].replace(/\s+(#|\/\/).*$/, '').replace(/^\s*(#|\/\/).*$/, '').trim();
+      if (!l) continue;
+      if (skip) { if (/\{$/.test(l)) skip++; if (l === '}') skip--; continue; }
+      if (!cur) {
+        let m;
+        if ((m = l.match(/^resource\s+"([\w-]+)"\s+"([\w-]+)"\s*\{$/))) {
+          if (!TYPES[m[1]]) throw hclErr(file, n, 'Invalid resource type', `The provider hashicorp/google does not support resource type "${m[1]}" in this simulation.`);
+          const addr = m[1] + '.' + m[2]; if (out.resources[addr]) throw hclErr(file, n, 'Duplicate resource "' + m[1] + '" configuration', `A ${m[1]} resource named "${m[2]}" was already declared.`);
+          cur = { kind: 'resource', type: m[1], name: m[2], addr, attrs: {}, file, line: n }; prefix = []; continue;
+        }
+        if (/^moved\s*\{$/.test(l)) { cur = { kind: 'moved', attrs: {}, file, line: n }; prefix = []; continue; }
+        if (/^(terraform|provider\s+"[\w-]+"|variable\s+"[\w-]+"|output\s+"[\w-]+"|locals)\s*\{$/.test(l)) { skip = 1; continue; }
+        if (/^import\s*\{$/.test(l)) throw hclErr(file, n, 'Unsupported block type', 'import blocks are not part of this simulation: use the terraform import command.');
+        throw hclErr(file, n, 'Unsupported block type', `Blocks of this kind are not expected here: "${l}".`);
+      }
+      if (l === '}') { if (prefix.length) { prefix.pop(); continue; }
+        if (cur.kind === 'resource') out.resources[cur.addr] = cur;
+        else { const f = cur.attrs.from, t = cur.attrs.to; if (!f || !t || !f.ref || !t.ref) throw hclErr(file, cur.line, 'Invalid "moved" block', 'A moved block needs from = OLD_ADDRESS and to = NEW_ADDRESS (unquoted).'); out.moved.push({ from: f.ref, to: t.ref }); }
+        cur = null; continue; }
+      let m;
+      if ((m = l.match(/^([a-z_]+)\s*\{$/))) { prefix.push(m[1]); continue; }
+      if ((m = l.match(/^([a-z_]+)\s*=\s*(.+)$/))) { cur.attrs[prefix.concat(m[1]).join('.')] = parseVal(m[2], file, n); continue; }
+      throw hclErr(file, n, 'Argument or block definition required', `An argument or block definition is required here: "${l}".`);
+    }
+    if (cur || skip) throw hclErr(file, lines.length, 'Unclosed configuration block', 'There is no closing brace for this block before the end of the file.');
+  }
+  function readConfig(st) {
+    const out = { resources: {}, moved: [] };
+    const files = L.children(st, INFRA).filter(p => /\.tf$/.test(p) && st.fs[p].t === 'f');
+    if (!files.length) throw CmdError('╷\n│ Error: No configuration files\n│ \n│ Plan requires configuration to be present. Planning without a configuration would mark everything for destruction, which is normally not what is desired.\n╵');
+    files.forEach(p => parseFile(st.fs[p].c, p.split('/').pop(), out));
+    for (const r of Object.values(out.resources)) for (const k of TYPES[r.type].fn) if (r.attrs[k] === undefined) throw hclErr(r.file, r.line, 'Missing required argument', `The argument "${k}" is required, but no definition was found.`);
+    return out;
+  }
+
+  // ------------------------------------------------------------------ plan / apply engine
+  const clone = o => JSON.parse(JSON.stringify(o));
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const fv = v => Array.isArray(v) ? '[' + v.map(x => `"${x}"`).join(', ') + ']' : typeof v === 'string' ? `"${v}"` : String(v);
+  const split = a => { const i = a.indexOf('.'); return [a.slice(0, i), a.slice(i + 1)]; };
+  const pad = (keys) => Math.max(2, ...keys.map(k => k.length));
+
+  function computePlan(st, opts) {
+    opts = opts || {};
+    const cfg = readConfig(st);
+    const state = clone(st.tf.state); const moved = [];
+    for (const m of cfg.moved) if (state[m.from] && !state[m.to] && cfg.resources[m.to]) { state[m.to] = state[m.from]; delete state[m.from]; moved.push(m); }
+    const drift = [];
+    if (!opts.noRefresh) for (const addr of Object.keys(state)) {
+      const s = state[addr], c = st.cloud[s.id];
+      if (!c) { drift.push({ addr, gone: true, id: s.id }); delete state[addr]; continue; }
+      const ch = Object.keys(c.attrs).filter(k => !eq(c.attrs[k], s.attrs[k]));
+      if (ch.length) drift.push({ addr, id: s.id, ch: ch.map(k => [k, s.attrs[k], c.attrs[k]]) });
+      s.attrs = clone(c.attrs);
+    }
+    const actions = [];
+    if (!opts.refreshOnly) {
+      for (const [addr, r] of Object.entries(cfg.resources)) {
+        const s = state[addr];
+        if (!s) { actions.push({ addr, op: 'create', type: r.type, after: r.attrs, line: r.line, file: r.file }); continue; }
+        const ch = Object.keys(r.attrs).filter(k => !eq(r.attrs[k], s.attrs[k]));
+        if (ch.length) actions.push({ addr, op: ch.some(k => TYPES[r.type].fn.includes(k)) ? 'replace' : 'update', type: r.type, id: s.id, before: s.attrs, after: r.attrs, ch, line: r.line, file: r.file });
+      }
+      for (const addr of Object.keys(state)) if (!cfg.resources[addr]) actions.push({ addr, op: 'destroy', type: split(addr)[0], id: state[addr].id, before: state[addr].attrs });
+    }
+    if (opts.target) { const keep = actions.filter(a => opts.target.includes(a.addr)); actions.length = 0; actions.push(...keep); }
+    return { cfg, state, moved, drift, actions, refreshOnly: !!opts.refreshOnly };
+  }
+
+  function refreshLines(st, p) { return Object.keys(st.tf.state).sort().map(a => `${p.moved.find(m => m.from === a) ? p.moved.find(m => m.from === a).to : a}: Refreshing state... [id=${st.tf.state[a].id}]`); }
+  function actionBlock(a) {
+    const [type, name] = split(a.addr); const out = [];
+    if (a.op === 'create') {
+      const keys = ['id', ...Object.keys(a.after)]; const w = pad(keys);
+      out.push(`  # ${a.addr} will be created`, `  + resource "${type}" "${name}" {`, `      + ${'id'.padEnd(w)} = (known after apply)`);
+      Object.keys(a.after).forEach(k => out.push(`      + ${k.padEnd(w)} = ${fv(a.after[k])}`));
+    } else if (a.op === 'destroy') {
+      const keys = ['id', ...Object.keys(a.before)]; const w = pad(keys);
+      out.push(`  # ${a.addr} will be destroyed`, `  # (because ${a.addr} is not in configuration)`, `  - resource "${type}" "${name}" {`, `      - ${'id'.padEnd(w)} = "${a.id}" -> null`);
+      Object.keys(a.before).forEach(k => out.push(`      - ${k.padEnd(w)} = ${fv(a.before[k])} -> null`));
+    } else {
+      const rep = a.op === 'replace'; const keys = ['id', ...a.ch]; const w = pad(keys);
+      out.push(`  # ${a.addr} ${rep ? 'must be replaced' : 'will be updated in-place'}`, `${rep ? '-/+' : '  ~'} resource "${type}" "${name}" {`);
+      out.push(rep ? `      ~ ${'id'.padEnd(w)} = "${a.id}" -> (known after apply)` : `        ${'id'.padEnd(w)} = "${a.id}"`);
+      a.ch.forEach(k => out.push(`      ~ ${k.padEnd(w)} = ${a.before[k] === undefined ? 'null' : fv(a.before[k])} -> ${fv(a.after[k])}${rep && TYPES[a.type].fn.includes(k) ? ' # forces replacement' : ''}`));
+      const hidden = Object.keys(a.after).length - a.ch.length; if (hidden > 0) out.push(`        # (${hidden} unchanged attribute${hidden > 1 ? 's' : ''} hidden)`);
+    }
+    out.push('    }'); return out.join('\n');
+  }
+  function planText(st, p, verb) {
+    const out = refreshLines(st, p);
+    if (p.drift.length) {
+      out.push('', 'Note: Objects have changed outside of Terraform', '', 'Terraform detected the following changes made outside of Terraform since the last "terraform apply" which may have affected this plan:', '');
+      p.drift.forEach(d => {
+        const [type, name] = split(d.addr);
+        if (d.gone) { out.push(`  # ${d.addr} has been deleted`, `  - resource "${type}" "${name}" {`, `      - id = "${d.id}" -> null`, '    }', ''); return; }
+        const w = pad(['id', ...d.ch.map(c => c[0])]);
+        out.push(`  # ${d.addr} has changed`, `  ~ resource "${type}" "${name}" {`, `        ${'id'.padEnd(w)} = "${d.id}"`);
+        d.ch.forEach(([k, a, b]) => out.push(`      ~ ${k.padEnd(w)} = ${a === undefined ? 'null' : fv(a)} -> ${fv(b)}`));
+        out.push('    }', '');
+      });
+      out.push(p.refreshOnly ? 'This is a refresh-only plan, so Terraform will not take any actions to undo these. If you were expecting these changes then you can apply this plan to record the updated values in the Terraform state without changing any remote objects.' : 'Unless you have made equivalent changes to your configuration, or ignored the relevant attributes using ignore_changes, the following plan may include actions to undo or respond to these changes.', '', '────────────────────────────────────────────────────────────');
+    }
+    if (p.refreshOnly) { if (!p.drift.length) out.push('', 'No changes. Your infrastructure still matches the configuration.'); return out.join('\n'); }
+    if (!p.actions.length && !p.moved.length) {
+      out.push('', 'No changes. Your infrastructure matches the configuration.', '', `Terraform has compared your real infrastructure against your configuration and found no differences, so no changes are needed.`);
+      return out.join('\n');
+    }
+    const syms = []; const ops = p.actions.map(a => a.op);
+    if (ops.includes('create')) syms.push('  + create'); if (ops.includes('update')) syms.push('  ~ update in-place'); if (ops.includes('destroy')) syms.push('  - destroy'); if (ops.includes('replace')) syms.push('-/+ destroy and then create replacement');
+    if (syms.length) out.push('', 'Terraform used the selected providers to generate the following execution plan. Resource actions are indicated with the following symbols:', ...syms);
+    out.push('', `Terraform will perform the following actions:`, '');
+    p.moved.forEach(m => { const s = p.state[m.to]; const [t, n] = split(m.to); out.push(`  # ${m.from} has moved to ${m.to}`, `    resource "${t}" "${n}" {`, `        id   = "${s.id}"`, `        name = "${s.attrs.name}"`, `        # (${Object.keys(s.attrs).length - 1} unchanged attributes hidden)`, '    }', ''); });
+    p.actions.forEach(a => out.push(actionBlock(a), ''));
+    const c = k => p.actions.filter(a => a.op === k).length;
+    out.push(`Plan: ${c('create') + c('replace')} to add, ${c('update')} to change, ${c('destroy') + c('replace')} to destroy.`);
+    if (verb === 'plan') out.push('', '────────────────────────────────────────────────────────────', '', p.saved ? `Saved the plan to: ${p.saved}\n\nTo perform exactly these actions, run the following command to apply:\n    terraform apply "${p.saved}"` : 'Note: You didn\'t use the -out option to save this plan, so Terraform can\'t guarantee to take exactly these actions if you run "terraform apply" now.');
+    return out.join('\n');
+  }
+
+  function applyPlan(st, p) {
+    const out = []; const fail = msg => ({ text: out.concat(['', msg]).join('\n'), cls: 'err' });
+    st.tf.state = clone(p.state); st.tf.serial++;
+    if (p.refreshOnly) { out.push('', `Apply complete! Resources: 0 added, 0 changed, 0 destroyed.`); return out.join('\n'); }
+    const cnt = { add: 0, change: 0, destroy: 0 };
+    const order = [...p.actions.filter(a => a.op === 'destroy' || a.op === 'replace'), ...p.actions.filter(a => a.op === 'update'), ...p.actions.filter(a => a.op === 'create' || a.op === 'replace')];
+    const seen = new Set();
+    for (const a of order) {
+      const T = TYPES[a.type];
+      const destroyStep = (a.op === 'destroy' || (a.op === 'replace' && !seen.has(a.addr)));
+      if (destroyStep) {
+        seen.add(a.addr);
+        if (a.before.deletion_protection === true) return fail(`╷\n│ Error: Error, failed to delete instance because deletion_protection is set to true. Set it to false to proceed with instance deletion\n╵`);
+        out.push(`${a.addr}: Destroying... [id=${a.id}]`); delete st.cloud[a.id]; delete st.tf.state[a.addr]; out.push(`${a.addr}: Destruction complete after ${a.type === 'google_sql_database_instance' ? '3m12s' : '9s'}`); cnt.destroy++;
+        if (a.type === 'google_sql_database_instance') st.flags.dbDestroyed = true;
+        if (a.op === 'replace') continue; else continue;
+      }
+      if (a.op === 'update') {
+        out.push(`${a.addr}: Modifying... [id=${a.id}]`); Object.assign(st.cloud[a.id].attrs, clone(a.after)); st.tf.state[a.addr].attrs = clone(st.cloud[a.id].attrs); out.push(`${a.addr}: Modifications complete after ${T.t} [id=${a.id}]`); cnt.change++;
+        if (a.addr === WEB && a.after.machine_type !== 'e2-standard-4' && st.V.fault === 'drift') st.flags.downgraded = true;
+        continue;
+      }
+      const id = T.id(a.after);
+      out.push(`${a.addr}: Creating...`);
+      if (st.cloud[id]) {
+        const msg = a.type === 'google_storage_bucket' ? 'googleapi: Error 409: Your previous request to create the named bucket succeeded and you already own it., conflict' : `googleapi: Error 409: The resource '${id}' already exists, alreadyExists`;
+        const ln = (st.fs[INFRA + '/' + a.file].c.split('\n')[a.line - 1] || '').trim();
+        out.push(`\nApply complete with errors. Resources: ${cnt.add} added, ${cnt.change} changed, ${cnt.destroy} destroyed.`);
+        return fail(`╷\n│ Error: ${msg}\n│ \n│   with ${a.addr},\n│   on ${a.file} line ${a.line}, in resource "${a.type}" "${split(a.addr)[1]}":\n│   ${a.line}: ${ln}\n│ \n╵`);
+      }
+      st.cloud[id] = { type: a.type, attrs: clone(a.after) }; st.tf.state[a.addr] = { id, attrs: clone(a.after) };
+      out.push(`${a.addr}: Creation complete after ${T.t} [id=${id}]`); cnt.add++;
+      if (a.type === 'google_sql_database_instance') st.flags.dbRecreated = true;
+    }
+    out.push('', `Apply complete! Resources: ${cnt.add} added, ${cnt.change} changed, ${cnt.destroy} destroyed.`);
+    return out.join('\n');
+  }
+
+  function lockErr(st) {
+    return CmdError(`╷\n│ Error: Error acquiring the state lock\n│ \n│ Error message: writing "gs://contoso-tfstate/prod/default.tflock" failed:\n│ googleapi: Error 412: At least one of the pre-conditions you specified did\n│ not hold., conditionNotMet\n│ Lock Info:\n│   ID:        ${LOCK.id}\n│   Path:      gs://contoso-tfstate/prod/default.tflock\n│   Operation: OperationTypeApply\n│   Who:       ${LOCK.who}\n│   Version:   1.9.8\n│   Created:   ${LOCK.created}\n│   Info:      \n│ \n│ Terraform acquires a state lock to protect the state from being written\n│ by multiple users at the same time. Please resolve the issue above and try\n│ again. For most commands, you can disable locking with the "-lock=false"\n│ flag, but this is not recommended.\n╵`);
+  }
+
+  function terraformCmd(lab) {
+    const S = () => lab.state;
+    return {
+      terraform: {
+        raw: true, desc: 'Terraform CLI: init, validate, fmt, plan, apply, show, state (list|show|mv|rm|pull), import, force-unlock, version', run: a0 => {
+          const st = S(); let toks = a0._pos.slice();
+          let dir = st.cwd; const ch = toks.findIndex(t => t.startsWith('-chdir='));
+          if (ch >= 0) { dir = L.norm(toks[ch].split('=')[1], st.cwd, HOME); toks.splice(ch, 1); }
+          const sub = toks.shift(); const flags = toks.filter(t => t.startsWith('-')); const pos = toks.filter(t => !t.startsWith('-'));
+          const has = f => flags.some(x => x === f || x === '-' + f.slice(1) || x === '-' + f);
+          const noLock = flags.includes('-lock=false');
+          const inDir = () => { if (dir !== INFRA) throw CmdError(`╷\n│ Error: No configuration files\n│ \n│ ${sub === 'plan' ? 'Plan' : 'This command'} requires configuration to be present in the working directory (${dir.replace(HOME, '~')}).\n│ The Terraform code for production is in ~/infra (cd ~/infra).\n╵`); };
+          const lock = () => { if (st.tf.lock) { if (noLock) { st.flags.noLock = true; return; } throw lockErr(st); } };
+          if (flags.includes('-refresh=false')) st.flags.noRefresh = true;
+          const targets = flags.filter(f => f.startsWith('-target=')).map(f => f.split('=')[1]);
+          switch (sub) {
+            case undefined: case 'help': case '-help': case '--help':
+              return 'Usage: terraform [global options] <subcommand> [args]\n\nMain commands:\n  init          Prepare your working directory for other commands\n  validate      Check whether the configuration is valid\n  plan          Show changes required by the current configuration\n  apply         Create or update infrastructure\n\nOther commands:\n  fmt           Reformat your configuration in the standard style\n  force-unlock  Release a stuck lock on the current workspace\n  import        Associate existing infrastructure with a Terraform resource\n  show          Show the current state or a saved plan\n  state         Advanced state management (list, show, mv, rm, pull)\n  version       Show the current Terraform version\n\nGlobal options:\n  -chdir=DIR    Switch to a different working directory before executing';
+            case 'version': case '-version': case '--version': return 'Terraform v1.9.8\non linux_amd64\n+ provider registry.terraform.io/hashicorp/google v6.12.0';
+            case 'init': inDir(); return 'Initializing the backend...\n\nSuccessfully configured the backend "gcs"! Terraform will automatically\nuse this backend unless the backend configuration changes.\nInitializing provider plugins...\n- Reusing previous version of hashicorp/google from the dependency lock file\n- Using previously-installed hashicorp/google v6.12.0\n\nTerraform has been successfully initialized!';
+            case 'validate': inDir(); readConfig(st); return 'Success! The configuration is valid.';
+            case 'fmt': inDir(); readConfig(st); return '';
+            case 'plan': case 'apply': {
+              inDir(); if (sub === 'plan') st.flags.planTried = true;
+              const savedArg = sub === 'apply' && pos[0];
+              if (savedArg) {
+                const sp = st.tf.saved[savedArg]; if (!sp) throw CmdError(`╷\n│ Error: Failed to load "${savedArg}" as a plan file\n│ \n│ open ${savedArg}: no such file or directory\n╵`);
+                lock();
+                const now = computePlan(st, sp.opts);
+                if (sp.serial !== st.tf.serial || !eq(now.actions.map(a => [a.addr, a.op, a.after]), sp.sig)) throw CmdError('╷\n│ Error: Saved plan is stale\n│ \n│ The given plan file can no longer be applied because the state was changed\n│ by another operation after the plan was created.\n╵');
+                delete st.tf.saved[savedArg]; delete st.fs[INFRA + '/' + savedArg];
+                const r = applyPlan(st, now); st.flags.applied = true; return r;
+              }
+              lock();
+              const opts = { refreshOnly: has('-refresh-only'), noRefresh: flags.includes('-refresh=false'), target: targets.length ? targets : null };
+              const p = computePlan(st, opts);
+              if (sub === 'plan') {
+                st.flags.planned = true;
+                const out = flags.find(f => f.startsWith('-out='));
+                if (out) { const name = out.split('=')[1]; p.saved = name; st.tf.saved[name] = { opts, serial: st.tf.serial, sig: p.actions.map(a => [a.addr, a.op, a.after]) }; st.fs[INFRA + '/' + name] = L.f('(binary plan file)', 'ruben', 'ruben'); }
+                st.flags.lastPlanClean = !opts.refreshOnly && !opts.target && !p.actions.length && !p.moved.length && !p.drift.length;
+                const warn = targets.length ? '\n\n╷\n│ Warning: Resource targeting is in effect\n│ \n│ You are creating a plan with the -target option, which means that the\n│ result of this plan may not represent all of the changes requested by the\n│ current configuration.\n╵' : '';
+                return planText(st, p, 'plan') + warn;
+              }
+              if (!has('-auto-approve')) return planText(st, p, 'apply') + '\n\nDo you want to perform these actions?\n  Terraform will perform the actions described above.\n  Only \'yes\' will be accepted to approve.\n\n  Enter a value: \n\nApply cancelled.\n(This simulation can\'t answer prompts: use terraform apply -auto-approve, or better, terraform plan -out=tfplan then terraform apply tfplan.)';
+              const r = applyPlan(st, p); st.flags.applied = true; st.flags.blindApply = true;
+              const txt = planText(st, Object.assign({}, p, { drift: [] }), 'apply').split('\n').filter(l => !/Refreshing state/.test(l)).join('\n');
+              return typeof r === 'string' ? { text: txt + '\n' + r } : { text: txt + '\n' + r.text, cls: 'err' };
+            }
+            case 'show': {
+              inDir();
+              if (pos[0]) { const sp = st.tf.saved[pos[0]]; if (!sp) throw CmdError(`Failed to read the given file as a state or plan file: open ${pos[0]}: no such file or directory`); return planText(st, computePlan(st, sp.opts), 'show'); }
+              return Object.keys(st.tf.state).sort().map(a => stateShow(st, a)).join('\n\n');
+            }
+            case 'state': {
+              inDir(); const op = pos.shift();
+              if (op === 'list') { st.flags.stateInspected = true; const ks = Object.keys(st.tf.state).sort(); return ks.filter(k => !pos.length || pos.some(p => k.startsWith(p))).join('\n'); }
+              if (op === 'show') { if (!pos[0]) throw CmdError('Exactly one argument expected: the address of a resource. Example: terraform state show ' + WEB); if (!st.tf.state[pos[0]]) throw CmdError(`No instance found for the given address!\n\nThis command requires that the address references one specific instance.\nTo view the available instances, use "terraform state list".`); st.flags.stateInspected = true; return stateShow(st, pos[0]); }
+              if (op === 'pull') { st.flags.stateInspected = true; return JSON.stringify({ version: 4, terraform_version: '1.9.8', serial: st.tf.serial, lineage: '6f1c2b0e-3a51-4c2e-9d7e-1f0c8a7b5e42', resources: Object.keys(st.tf.state).sort().map(a => { const [t, n] = split(a); return { mode: 'managed', type: t, name: n, instances: [{ attributes: Object.assign({ id: st.tf.state[a].id }, st.tf.state[a].attrs) }] }; }) }, null, 2); }
+              if (op === 'mv') {
+                if (pos.length !== 2) throw CmdError('Exactly two arguments expected: SOURCE and DESTINATION.\nUsage: terraform state mv [options] SOURCE DESTINATION');
+                const [from, to] = pos; if (!st.tf.state[from]) throw CmdError(`╷\n│ Error: Invalid source address\n│ \n│ Cannot move ${from}: does not match anything in the current state.\n╵`);
+                if (st.tf.state[to]) throw CmdError(`╷\n│ Error: Invalid target address\n│ \n│ Cannot move to ${to}: there is already a resource instance at that address in the current state.\n╵`);
+                if (split(from)[0] !== split(to)[0]) throw CmdError(`╷\n│ Error: Invalid state move request\n│ \n│ Cannot move ${from} to ${to}: resource types don't match.\n╵`);
+                if (flags.includes('-dry-run')) return `Would move "${from}" to "${to}"`;
+                lock(); st.tf.state[to] = st.tf.state[from]; delete st.tf.state[from]; st.tf.serial++; st.flags.stateMoved = true;
+                return `Move "${from}" to "${to}"\nSuccessfully moved 1 object(s).`;
+              }
+              if (op === 'rm') {
+                if (!pos.length) throw CmdError('At least one address is required.');
+                lock(); const out = []; for (const a of pos) { if (!st.tf.state[a]) throw CmdError(`╷\n│ Error: Invalid target address\n│ \n│ No matching objects found. To view the available instances, use "terraform state list".\n╵`); delete st.tf.state[a]; out.push(`Removed ${a}`); }
+                st.tf.serial++; st.flags.stateRm = true; return out.join('\n') + `\nSuccessfully removed ${pos.length} resource instance(s).`;
+              }
+              throw CmdError('Usage: terraform state <subcommand> [options] [args]\n\nSubcommands: list, show, mv, rm, pull');
+            }
+            case 'import': {
+              inDir(); if (pos.length !== 2) throw CmdError('The import command expects two arguments.\nUsage: terraform import [options] ADDRESS ID');
+              const [addr, rid] = pos; const cfg = readConfig(st);
+              if (!cfg.resources[addr]) throw CmdError(`╷\n│ Error: resource address "${addr}" does not exist in the configuration.\n│ \n│ Before importing this resource, please create its configuration in the root module.\n╵`);
+              lock();
+              if (st.tf.state[addr]) throw CmdError(`╷\n│ Error: Resource already managed by Terraform\n│ \n│ Terraform is already managing a remote object for ${addr}. To import to this address you must first remove the existing object from the state.\n╵`);
+              const type = split(addr)[0]; const id = rid.replace(/^contoso-prod\//, '');
+              const obj = st.cloud[id]; const out = [`${addr}: Importing from ID "${rid}"...`, `${addr}: Import prepared!`, `  Prepared ${type} for import`, `${addr}: Refreshing state... [id=${id}]`];
+              if (!obj || obj.type !== type) throw CmdError(out.slice(0, 1).join('\n') + `\n╷\n│ Error: Cannot import non-existent remote object\n│ \n│ While attempting to import an existing object to "${addr}", the provider\n│ detected that no object exists with the given id. Only pre-existing objects\n│ can be imported; check that the id is correct.\n╵`);
+              st.tf.state[addr] = { id, attrs: clone(obj.attrs) }; st.tf.serial++; st.flags.imported = true;
+              return out.join('\n') + '\n\nImport successful!\n\nThe resources that were imported are shown above. These resources are now in\nyour Terraform state and will henceforth be managed by Terraform.';
+            }
+            case 'force-unlock': {
+              inDir(); const id = pos[0]; if (!id) throw CmdError('Expected a single argument: LOCK_ID');
+              if (!st.tf.lock) throw CmdError(`Failed to unlock state: failed to retrieve lock info for lock ID "${id}": storage: object doesn't exist`);
+              if (id !== LOCK.id) throw CmdError(`Failed to unlock state: lock ID "${id}" does not match existing lock ID "${LOCK.id}"`);
+              if (!flags.includes('-force')) return 'Do you really want to force-unlock?\n  Terraform will remove the lock on the remote state.\n  This will allow local Terraform commands to modify this state, even though it\n  may still be in use. Only \'yes\' will be accepted to confirm.\n\n  Enter a value: \n\nforce-unlock cancelled.\n(This simulation can\'t answer prompts: add -force once you are sure nobody is using the lock.)';
+              st.tf.lock = null; st.flags.unlocked = true;
+              return 'Terraform state has been successfully unlocked!\n\nThe state has been unlocked, and Terraform commands should now be able to\nobtain a new lock on the remote state.';
+            }
+            default: throw CmdError(`Terraform has no command named "${sub}".\n\nTo see all of Terraform's top-level commands, run:\n  terraform -help`);
+          }
+        }
+      },
+      gh: {
+        raw: true, desc: 'GitHub CLI (read-only here): gh run list', run: a0 => {
+          const st = S(); const t = a0._pos;
+          if (t[0] !== 'run' || (t[1] !== 'list' && t[1] !== 'view')) throw CmdError('This lab supports: gh run list [--workflow terraform.yml], gh run view ID');
+          st.flags.ciChecked = true;
+          const runs = st.V.fault === 'lock'
+            ? [['X', 'terraform apply (PR #219 merged)', 'terraform.yml', 'main', 'push', '11920418', '0m41s', 'cancelled', '3d'], ['✓', 'terraform plan (PR #219)', 'terraform.yml', 'pr-219', 'pull_request', '11920377', '1m02s', 'completed', '3d'], ['✓', 'terraform apply (PR #214)', 'terraform.yml', 'main', 'push', '11874401', '2m18s', 'completed', '6d']]
+            : [['✓', st.V.fault === 'rename' ? 'terraform plan (PR #212 refactor: rename orders_db)' : 'terraform plan (nightly)', 'terraform.yml', 'main', 'schedule', '11931102', '1m05s', 'completed', '9h'], ['✓', 'terraform apply (PR #211)', 'terraform.yml', 'main', 'push', '11874401', '2m18s', 'completed', '6d']];
+          if (t[1] === 'view') { const r = runs.find(x => x[5] === t[2]); if (!r) throw CmdError(`could not find any workflow run with ID ${t[2] || ''}`.trim()); return r[7] === 'cancelled' ? `X main terraform.yml · ${r[5]}\nTriggered via push 3d ago\n\nJOBS\nX apply in 0m41s (ID 33018876)\n  ✓ Set up job\n  ✓ terraform init\n  X terraform apply\n    The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.\n  - Post terraform apply\n\nThe run was cancelled; nothing is running for this workflow now.` : `✓ main terraform.yml · ${r[5]}\nTriggered via ${r[4]} ${r[8]} ago\n\nJOBS\n✓ ${/apply/.test(r[1]) ? 'apply' : 'plan'} in ${r[6]}`; }
+          return 'STATUS  TITLE                                              WORKFLOW       BRANCH  EVENT         ID        ELAPSED  AGE\n' + runs.map(r => `${r[0].padEnd(7)} ${r[1].padEnd(50)} ${r[2].padEnd(14)} ${r[3].padEnd(7)} ${r[4].padEnd(13)} ${r[5].padEnd(9)} ${r[6].padEnd(8)} ${r[8]}`).join('\n') + (st.V.fault === 'lock' ? '\n\n(no runs in progress)' : '');
+        }
+      }
+    };
+  }
+  function stateShow(st, a) {
+    const [t, n] = split(a); const s = st.tf.state[a]; const keys = ['id', ...Object.keys(s.attrs)]; const w = pad(keys);
+    return `# ${a}:\nresource "${t}" "${n}" {\n    ${'id'.padEnd(w)} = "${s.id}"\n` + Object.keys(s.attrs).map(k => `    ${k.padEnd(w)} = ${fv(s.attrs[k])}`).join('\n') + '\n}';
+  }
+
+  // ------------------------------------------------------------------ state
+  function createState(v) {
+    const V = VARIANTS[v]; const fs = L.baseFs('ruben');
+    fs['/etc/hostname'] = L.f('ops-jump01\n'); fs[INFRA] = L.d('ruben', 'ruben'); fs[INFRA + '/.terraform'] = L.d('ruben', 'ruben');
+    fs[INFRA + '/main.tf'] = L.f(mainTf(V, false), 'ruben', 'ruben');
+    fs[INFRA + '/.terraform.lock.hcl'] = L.f('# This file is maintained automatically by "terraform init".\nprovider "registry.terraform.io/hashicorp/google" {\n  version     = "6.12.0"\n  constraints = "~> 6.0"\n}\n', 'ruben', 'ruben');
+    const notes = {
+      drift: '## Recent changes\n- Fri 2026-11-20 23:40  CHG-5512 (approved, emergency): web-01 scaled up in the console from e2-medium to e2-standard-4 during the Black Friday load test. KEEP IT: the capacity review signed off on e2-standard-4 permanently.\n- Security scanner (2026-11-23): "allow-iap-ssh exposes tcp/22 more broadly than the baseline". Nobody has a change ticket for that.\n',
+      rename: '## Recent changes\n- 2026-11-23  PR #212 merged: refactor, rename google_sql_database_instance.orders_db -> .orders (naming standard). Not applied yet.\n- deletion_protection on the DB was turned off for the PG16 migration and not re-enabled yet.\n',
+      lock: '## Recent changes\n- 2026-11-21  PR #219 merged: adds google_storage_bucket.assets. The bucket contoso-prod-assets was created by hand in the console during INC-21007 and already holds the product images.\n- The apply job for PR #219 died with the runner (see GitHub Actions).\n'
+    }[V.fault];
+    fs[INFRA + '/README.md'] = L.f(`# contoso-prod infrastructure\n\nRemote state: gs://contoso-tfstate/prod (locking enabled).\nWorkflow: plan -> review -> apply. Production is changed only through Terraform.\n\n${notes}`, 'ruben', 'ruben');
+    const st = { v, V, fs, cwd: HOME, users: L.baseUsers('ruben'), services: { ssh: { installed: true, active: true, enabled: true } }, units: {}, packages: ['terraform', 'gh'], ufw: { enabled: false, defaultIn: 'deny', rules: [] }, flags: {} };
+    const web = { name: 'web-01', machine_type: 'e2-medium', zone: 'us-central1-a' };
+    const fw = { name: 'allow-iap-ssh', network: 'prod-vpc', source_ranges: ['35.235.240.0/20'], 'allow.protocol': 'tcp', 'allow.ports': ['22'] };
+    const db = { name: 'orders-prod', region: 'us-central1', database_version: 'POSTGRES_16', deletion_protection: V.fault !== 'rename', 'settings.tier': 'db-custom-2-7680' };
+    const id = (t, a) => TYPES[t].id(a);
+    st.cloud = {};
+    st.cloud[id('google_compute_instance', web)] = { type: 'google_compute_instance', attrs: Object.assign({}, web, V.fault === 'drift' ? { machine_type: 'e2-standard-4' } : {}) };
+    st.cloud[id('google_compute_firewall', fw)] = { type: 'google_compute_firewall', attrs: Object.assign({}, fw, V.fault === 'drift' ? { source_ranges: ['35.235.240.0/20', '0.0.0.0/0'] } : {}) };
+    st.cloud['orders-prod'] = { type: 'google_sql_database_instance', attrs: clone(db) };
+    st.cloud['contoso-prod-assets'] = { type: 'google_storage_bucket', attrs: { name: 'contoso-prod-assets', location: 'US', 'versioning.enabled': false } };
+    st.tf = { serial: 41, saved: {}, lock: V.fault === 'lock' ? Object.assign({}, LOCK) : null, state: {} };
+    st.tf.state[WEB] = { id: id('google_compute_instance', web), attrs: clone(web) };
+    st.tf.state[FW] = { id: id('google_compute_firewall', fw), attrs: clone(fw) };
+    st.tf.state[DBA] = { id: 'orders-prod', attrs: clone(db) };
+    return st;
+  }
+
+  // ------------------------------------------------------------------ panels
+  function render(st) {
+    const rows = Object.entries(st.cloud).map(([id, o]) => {
+      const a = o.attrs; let d = '';
+      if (o.type === 'google_compute_instance') d = `${a.name} · <b>${a.machine_type}</b>`;
+      if (o.type === 'google_compute_firewall') d = `${a.name} · tcp/22 from ${a.source_ranges.map(r => r === '0.0.0.0/0' ? '<b class="bad-t">0.0.0.0/0</b>' : r).join(', ')}`;
+      if (o.type === 'google_sql_database_instance') d = `${a.name} · ${a.database_version} · ${st.flags.dbRecreated ? '<b class="bad-t">new, empty</b>' : '412 GB of orders'}`;
+      if (o.type === 'google_storage_bucket') d = `${a.name} · 18,402 objects · versioning ${a['versioning.enabled'] ? 'on' : 'off'}`;
+      return `<div style="padding:3px 0;border-bottom:1px solid var(--border)"><span class="muted">${o.type.replace('google_', '').replace('_instance', '')}</span><br>${d}</div>`;
+    });
+    if (st.flags.dbDestroyed && !st.cloud['orders-prod']) rows.push('<div class="bad-t">orders-prod was deleted</div>');
+    $('#cloud-panel').innerHTML = rows.join('');
+    const ks = Object.keys(st.tf.state).sort();
+    $('#state-panel').innerHTML = `<div class="muted">gs://contoso-tfstate/prod · serial ${st.tf.serial}</div>` + (st.tf.lock ? `<div class="bad-t">🔒 locked by ${esc(st.tf.lock.who)} since 2026-11-21</div>` : '<div class="ok-t">unlocked</div>') + ks.map(k => `<div><code>${k}</code></div>`).join('');
+  }
+
+  // ------------------------------------------------------------------ checks
+  function cfgSafe(st) { try { return readConfig(st); } catch (e) { return null; } }
+  function rootFixed(st) {
+    const V = st.V; const cfg = cfgSafe(st); if (!cfg) return 'main.tf doesn\'t parse: run terraform validate.';
+    if (V.fault === 'drift') {
+      const w = cfg.resources[WEB]; if (!w || w.attrs.machine_type !== 'e2-standard-4') return 'The approved change (CHG-5512) isn\'t in the code yet: the next apply would undo it.';
+      const f = Object.values(st.cloud).find(o => o.type === 'google_compute_firewall'); if (!f || f.attrs.source_ranges.includes('0.0.0.0/0')) return 'allow-iap-ssh still opens SSH to 0.0.0.0/0 in the real project.';
+      const fc = cfg.resources[FW]; if (!fc || (fc.attrs.source_ranges || []).includes('0.0.0.0/0')) return 'The code must keep SSH limited to the IAP range (35.235.240.0/20).';
+      return true;
+    }
+    if (V.fault === 'rename') {
+      if (!cfg.resources[DBB]) return 'Keep the refactor from PR #212: the resource is called orders in the code now.';
+      const s = st.tf.state[DBB]; if (!s || s.id !== 'orders-prod') return 'The state still tracks the database as orders_db, so Terraform thinks orders is a new database.';
+      return true;
+    }
+    if (!st.flags.unlocked) return st.tf.lock ? 'The state is still locked by the dead CI job.' : 'Release the lock with terraform force-unlock.';
+    const b = st.tf.state[BKT]; if (!b || b.id !== 'contoso-prod-assets') return 'Terraform still doesn\'t know about the existing contoso-prod-assets bucket.';
+    return true;
+  }
+  function damage(st) {
+    if (st.flags.dbDestroyed) return 'Terraform destroyed orders-prod (412 GB of orders). In real life: restore from backup and open an incident. Reset to try again.';
+    if (st.flags.downgraded) return 'The blind apply downgraded web-01 back to e2-medium, undoing the approved CHG-5512 scale-up (an outage during peak). Reset to try again.';
+    return null;
+  }
+  const penalties = st => [st.flags.noLock && '-lock=false', st.flags.noRefresh && '-refresh=false'].filter(Boolean);
+
+  const cfg = { user: 'ruben', home: HOME, host: 'ops-jump01', ip: '10.0.0.4', adminIp: '10.0.0.2', extra: lab => terraformCmd(lab) };
+  const TICKETS = {
+    drift: ['CHG-5530 · weekly apply', '"The nightly plan for contoso-prod shows changes nobody expected. Find out what changed outside Terraform, keep what was approved, revert what wasn\'t, and leave a clean plan." (platform lead)'],
+    rename: ['CHG-5531 · apply PR #212', '"PR #212 (naming refactor) is merged. Apply it, but the plan in CI looked scary. Make sure the orders database survives." (platform lead)'],
+    lock: ['CHG-5532 · finish PR #219', '"Every plan fails with a lock error since Saturday, and PR #219 (assets bucket) never applied. Unblock Terraform and finish the job without touching the bucket\'s data." (platform lead)']
+  };
+
+  let lab;
+  lab = Lab({
+    id: 'terraform-drift-lab', dialect: 'bash', variants: 3, termTitle: 'ruben@ops-jump01 — terraform (contoso-prod)',
+    prompt: st => `ruben@ops-jump01:${st.cwd === HOME ? '~' : st.cwd.replace(HOME, '~')}$ `,
+    banner: 'Welcome to Ubuntu 24.04.1 LTS\nTerraform v1.9.8 · gcloud project: contoso-prod\n\nType "help" for the commands; terraform -help for Terraform. Edit files with nano.\n',
+    createState, commands: lab => L.commands(lab, cfg), render,
+    onReset: st => { document.getElementById('ed-panel').hidden = true; const t = TICKETS[st.V.fault]; $('#wo-title').textContent = t[0]; $('#wo-text').innerHTML = t[1]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Look before you touch: run <code>terraform plan</code> in <code>~/infra</code> and inspect the state (<code>state list</code> / <code>state show</code>).',
+        check: st => (st.flags.planTried && st.flags.stateInspected) || (!st.flags.planTried ? 'Run terraform plan from ~/infra.' : 'Look at what the state tracks: terraform state list, terraform state show ADDRESS.'),
+        hints: ['Terraform works on the directory you are in: <code>cd ~/infra</code> first. Read <code>README.md</code> too.', 'The plan compares three things: the code, the state and the real resources. "Objects have changed outside of Terraform" means drift; "must be replaced" and "destroy" are red flags in production.', '<code>cd ~/infra</code>, <code>terraform plan</code>, <code>terraform state list</code>, <code>terraform state show ADDRESS</code>'] },
+      { text: 'Fix the root cause the safe way, so code, state and real infrastructure agree.',
+        check: st => rootFixed(st),
+        hints: [st => ({ drift: 'Two things changed in the console. Which one was approved? Check README.md.', rename: 'The plan wants to destroy orders_db and create orders: same database, new name in the code.', lock: 'Who holds the lock, and is that job still running? Check GitHub Actions (gh run list).' })[st.V.fault],
+          st => ({ drift: 'When reality is right, change the code to match it. When the code is right, apply it to revert reality.', rename: 'Tell Terraform it\'s the same object: move it in the state, or add a moved block.', lock: 'A lock from a dead runner can be released with terraform force-unlock LOCK_ID. Then the bucket that already exists needs to be adopted, not created.' })[st.V.fault],
+          st => ({ drift: 'Set <code>machine_type = "e2-standard-4"</code> in <code>main.tf</code>, keep <code>source_ranges = ["35.235.240.0/20"]</code>, then <code>terraform plan -out=tfplan</code> and <code>terraform apply tfplan</code>.', rename: `<code>terraform state mv ${DBA} ${DBB}</code> (or add <code>moved { from = ${DBA} to = ${DBB} }</code> and apply it).`, lock: `<code>gh run list</code>, then <code>terraform force-unlock -force ${LOCK.id}</code>, then <code>terraform import ${BKT} contoso-prod-assets</code>.` })[st.V.fault]] },
+      { text: 'Finish with a clean <code>terraform plan</code> ("No changes"), with production intact.',
+        check: st => { const d = damage(st); if (d) return d; if (rootFixed(st) !== true) return 'Fix the root cause first.'; let p; try { p = computePlan(st); } catch (e) { return 'The plan doesn\'t run yet.'; } if (p.actions.length || p.moved.length || p.drift.length) return 'The plan still has pending changes: review them, then apply what should change.'; if (!st.flags.lastPlanClean) return 'Run terraform plan once more to prove it shows "No changes".'; return true; },
+        hints: ['A clean plan means code, state and reality agree. A moved block and drift both count as pending until applied.', st => ({ drift: 'Once the code matches the approved size, the only remaining change should be reverting the firewall. Apply that with a saved plan.', rename: 'If you used a moved block, apply it once: the plan shows "has moved to" with 0 to add/change/destroy.', lock: 'After the import the plan shows one in-place update (versioning, as the code says). That one is safe to apply.' })[st.V.fault], 'Save and apply exactly what you reviewed: <code>terraform plan -out=tfplan</code>, <code>terraform apply tfplan</code>, then <code>terraform plan</code> again.'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ cmd: 'cd ~/infra' }, { cmd: 'cat README.md', note: 'The README has the change history: it says what was approved.' }];
+      const edit = () => [{ cmd: 'nano main.tf' }, { run: api => api.fill('#ed-text', mainTf(V, true), { instant: true }) }, { run: api => api.click('#ed-save') }];
+      if (V.fault === 'drift') {
+        s.push({ cmd: 'terraform plan', note: 'Two objects changed outside Terraform: web-01 got bigger (approved, CHG-5512) and the SSH rule now allows 0.0.0.0/0 (not approved). A blind apply would revert both.' });
+        s.push({ cmd: `terraform state show ${WEB}`, note: 'The state still says e2-medium: it was recorded before the console change.' });
+        s.push(...edit(), { note: 'Make the code match the approved size. The firewall stays as the code says, so applying will revert it.' });
+        s.push({ cmd: 'terraform plan -out=tfplan', note: 'Now the only action is the firewall going back to the IAP range.' }, { cmd: 'terraform apply tfplan' }, { cmd: 'terraform plan', note: 'No changes: code, state and reality agree.' });
+      }
+      if (V.fault === 'rename') {
+        s.push({ cmd: 'terraform plan', note: 'Destroy orders_db and create orders: with deletion_protection off, applying this would delete the production database.' });
+        s.push({ cmd: 'terraform state list', note: 'The state tracks the database under the old name.' });
+        s.push({ cmd: `terraform state mv ${DBA} ${DBB}`, note: 'Same object, new address. Nothing changes in the cloud.' });
+        s.push({ cmd: 'terraform plan', note: 'No changes. (Re-enabling deletion_protection is the next PR.)' });
+      }
+      if (V.fault === 'lock') {
+        s.push({ cmd: 'terraform plan', note: 'The state is locked by a GitHub Actions runner since Saturday.' });
+        s.push({ cmd: 'gh run list --workflow terraform.yml', note: 'The apply for PR #219 was cancelled when the runner died. Nothing is running, so the lock is orphaned.' });
+        s.push({ cmd: `terraform force-unlock -force ${LOCK.id}` });
+        s.push({ cmd: 'terraform state list', note: 'The bucket isn\'t in the state.' });
+        s.push({ cmd: 'terraform plan', note: 'Terraform wants to create a bucket that already exists (the apply would fail with 409).' });
+        s.push({ cmd: `terraform import ${BKT} contoso-prod-assets`, note: 'Adopt the existing bucket and its data.' });
+        s.push({ cmd: 'terraform plan -out=tfplan', note: 'One in-place update: turn on versioning, as the code says.' }, { cmd: 'terraform apply tfplan' }, { cmd: 'terraform plan', note: 'No changes.' });
+      }
+      return s;
+    },
+    debrief: [
+      { title: 'Read the plan, every time', text: '"Objects have changed outside of Terraform" is drift. <code>~</code> updates in place, <code>-/+</code> replaces (often data loss), <code>-</code> destroys. In production any replace or destroy needs a reason.' },
+      { title: 'Decide which side is right', text: 'Drift isn\'t always wrong. An approved console change goes into the code; an unapproved one gets reverted by applying the code. A blind apply reverts both.' },
+      { title: 'Renames are state operations', text: 'Renaming a resource in the code looks like "delete old, create new". <code>terraform state mv</code> or a <code>moved</code> block (reviewable in the PR) tells Terraform it\'s the same object.' },
+      { title: 'Adopt, don\'t recreate', text: 'Something created by hand is imported with <code>terraform import</code> (or an <code>import</code> block). Creating it again fails with 409 at best, or creates a duplicate.' },
+      { title: 'Locks protect you', text: 'Check that the holder is really gone (here a cancelled CI run) before <code>force-unlock</code> with the exact lock ID. <code>-lock=false</code> skips the protection for everyone and can corrupt the state.' },
+      { title: 'Apply what you reviewed', text: '<code>plan -out=tfplan</code> + <code>apply tfplan</code> applies exactly the reviewed plan, and refuses if the state changed meanwhile. Then re-enable guard rails like <code>deletion_protection</code>.' }
+    ]
+  });
+  L.attachEditor(lab);
+})();
+</script>
+</body>
+</html>

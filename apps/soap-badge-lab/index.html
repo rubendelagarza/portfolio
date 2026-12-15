@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: SOAP integration with a legacy badge system — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 30</div>
+    <h1>Lab: SOAP integration with a legacy badge system</h1>
+    <p>BadgeSys (building access, in service since 2011) only speaks SOAP, and its vendor upgraded the API to v2 over the weekend. Since then, new hires get no badge and leavers keep theirs. Read the WSDL, fix the requests, and register and suspend badges by hand until the integration is back.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~15 min</span><span class="pill">SOAP 1.1 · WSDL · WS-Security · curl</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> reading a WSDL (operations, <code>soapAction</code>, <code>targetNamespace</code>), building SOAP envelopes, WS-Security UsernameToken headers, reading SOAP Faults, trusting an internal CA instead of disabling TLS checks, and suspending access instead of deleting records.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div id="lab-terminal"></div>
+        <div id="editor-slot"></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel">
+          <h3>Ticket INC-31455</h3>
+          <p style="font-size:14px" id="wo-text"></p>
+          <p class="muted" style="font-size:12px;margin:0">Files in <code>~/badgesys</code>. Pipes work: <code>envsubst &lt; FILE | curl … -d @- URL | xmllint --format -</code>.</p>
+        </div>
+        <div class="panel">
+          <h3>Objectives</h3>
+          <ol id="lab-objectives" class="obj-list"></ol>
+        </div>
+        <div class="panel">
+          <h3>BadgeSys · badges (read-only view)</h3>
+          <div id="badge-panel" style="font-size:12px"></div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 30 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/linux-sim.js"></script>
+<script src="../../assets/iam-sim.js"></script>
+<script>
+(function () {
+  const L = LinuxSim, I = IamSim, { CmdError } = Lab, esc = Lab.util.esc;
+  const HOME = '/home/ruben', DIR = HOME + '/badgesys', HOST = 'badgesys.contoso.local', URL_ = `https://${HOST}/BadgeService/v2`;
+  const NS2 = 'urn:badgesys:v2', NS1 = 'urn:badgesys:v1', SOAPENV = 'http://schemas.xmlsoap.org/soap/envelope/', WSSE = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd';
+  const USER = 'svc-iam-badges', PASS = 'Bdg!2026-q4-Xr7';
+  const $ = s => document.querySelector(s);
+  document.getElementById('editor-slot').innerHTML = L.editorHtml();
+  const VARIANTS = [{ fault: 'action' }, { fault: 'security' }, { fault: 'namespace' }];
+
+  const SEC = `  <soapenv:Header>\n    <wsse:Security soapenv:mustUnderstand="1">\n      <wsse:UsernameToken>\n        <wsse:Username>\${BADGE_USER}</wsse:Username>\n        <wsse:Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordText">\${BADGE_PASS}</wsse:Password>\n      </wsse:UsernameToken>\n    </wsse:Security>\n  </soapenv:Header>`;
+  function envelope(V, fixed, body) {
+    const ns = !fixed && V.fault === 'namespace' ? NS1 : NS2;
+    const head = !fixed && V.fault === 'security' ? '  <soapenv:Header/>' : SEC;
+    return `<?xml version="1.0" encoding="UTF-8"?>\n<soapenv:Envelope xmlns:soapenv="${SOAPENV}"\n                  xmlns:bdg="${ns}"\n                  xmlns:wsse="${WSSE}">\n${head}\n  <soapenv:Body>\n${body}\n  </soapenv:Body>\n</soapenv:Envelope>\n`;
+  }
+  const regBody = op => `    <bdg:${op}>\n      <bdg:EmployeeId>E10951</bdg:EmployeeId>\n      <bdg:FullName>Mariana Ríos</bdg:FullName>\n      <bdg:Zones>\n        <bdg:Zone>HQ-LOBBY</bdg:Zone>\n        <bdg:Zone>HQ-FLOOR3</bdg:Zone>\n      </bdg:Zones>\n    </bdg:${op}>`;
+  const TPL = {
+    register: (V, f) => envelope(V, f, regBody(!f && V.fault === 'action' ? 'CreateBadge' : 'RegisterBadge')),
+    suspend: (V, f) => envelope(V, f, '    <bdg:SuspendBadge>\n      <bdg:BadgeId>B-77120</bdg:BadgeId>\n      <bdg:Reason>Leaver, last day 2026-12-11 (HR-88213)</bdg:Reason>\n    </bdg:SuspendBadge>'),
+    get: (V, f) => envelope(V, f, '    <bdg:GetBadge>\n      <bdg:EmployeeId>E10951</bdg:EmployeeId>\n    </bdg:GetBadge>')
+  };
+  const WSDL = `<?xml version="1.0" encoding="UTF-8"?>
+<!-- BadgeSys BadgeService v2 (2026-12-12). v1 (urn:badgesys:v1) was retired with this release. -->
+<definitions name="BadgeService"
+    targetNamespace="${NS2}"
+    xmlns:tns="${NS2}"
+    xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+    xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+    xmlns="http://schemas.xmlsoap.org/wsdl/">
+  <types>
+    <xsd:schema targetNamespace="${NS2}" elementFormDefault="qualified">
+      <xsd:element name="RegisterBadge"><!-- v1: CreateBadge (renamed in v2) -->
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="EmployeeId" type="xsd:string"/>
+          <xsd:element name="FullName" type="xsd:string"/>
+          <xsd:element name="Zones"><xsd:complexType><xsd:sequence><xsd:element name="Zone" type="xsd:string" maxOccurs="unbounded"/></xsd:sequence></xsd:complexType></xsd:element>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="RegisterBadgeResponse"><xsd:complexType><xsd:sequence><xsd:element name="BadgeId" type="xsd:string"/><xsd:element name="Status" type="xsd:string"/></xsd:sequence></xsd:complexType></xsd:element>
+      <xsd:element name="SuspendBadge"><xsd:complexType><xsd:sequence><xsd:element name="BadgeId" type="xsd:string"/><xsd:element name="Reason" type="xsd:string"/></xsd:sequence></xsd:complexType></xsd:element>
+      <xsd:element name="SuspendBadgeResponse"><xsd:complexType><xsd:sequence><xsd:element name="BadgeId" type="xsd:string"/><xsd:element name="Status" type="xsd:string"/></xsd:sequence></xsd:complexType></xsd:element>
+      <xsd:element name="DeleteBadge"><!-- permanently removes the badge and its door-access history -->
+        <xsd:complexType><xsd:sequence><xsd:element name="BadgeId" type="xsd:string"/></xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="GetBadge"><xsd:complexType><xsd:choice><xsd:element name="EmployeeId" type="xsd:string"/><xsd:element name="BadgeId" type="xsd:string"/></xsd:choice></xsd:complexType></xsd:element>
+    </xsd:schema>
+  </types>
+  <!-- messages omitted for brevity: one input/output message per operation -->
+  <portType name="BadgePort">
+    <operation name="RegisterBadge"/>
+    <operation name="SuspendBadge"/>
+    <operation name="DeleteBadge"/>
+    <operation name="GetBadge"/>
+  </portType>
+  <binding name="BadgeBinding" type="tns:BadgePort">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <!-- All operations require a WS-Security UsernameToken header (new in v2). -->
+    <operation name="RegisterBadge"><soap:operation soapAction="urn:badgesys:v2#RegisterBadge"/></operation>
+    <operation name="SuspendBadge"><soap:operation soapAction="urn:badgesys:v2#SuspendBadge"/></operation>
+    <operation name="DeleteBadge"><soap:operation soapAction="urn:badgesys:v2#DeleteBadge"/></operation>
+    <operation name="GetBadge"><soap:operation soapAction="urn:badgesys:v2#GetBadge"/></operation>
+  </binding>
+  <service name="BadgeService">
+    <port name="BadgePort" binding="tns:BadgeBinding"><soap:address location="${URL_}"/></port>
+  </service>
+</definitions>
+`;
+
+  function createState(v) {
+    const V = VARIANTS[v]; const fs = L.baseFs('ruben');
+    fs['/etc/hostname'] = L.f('iam-ops01\n'); fs[DIR] = L.d('ruben', 'ruben'); fs[DIR + '/requests'] = L.d('ruben', 'ruben');
+    fs[DIR + '/BadgeService.wsdl'] = L.f(WSDL, 'ruben', 'ruben');
+    fs[DIR + '/contoso-root-ca.pem'] = L.f('-----BEGIN CERTIFICATE-----\nMIIDdzCCAl+gAwIBAgIUQ29udG9zbyBJbnRlcm5hbCBSb290IENBIDIwMjQwDQYJ\nKoZIhvcNAQELBQAwSzELMAkGA1UEBhMCTVgxFTATBgNVBAoMDENvbnRvc28gTHRk\n... (Contoso Internal Root CA 2024) ...\n-----END CERTIFICATE-----\n', 'ruben', 'ruben');
+    fs[DIR + '/.env'] = L.f(`# BadgeSys service account (vault: IAM/badgesys). Load with: source .env\nBADGE_USER=${USER}\nBADGE_PASS=${PASS}\n`, 'ruben', 'ruben', 0o600);
+    fs[DIR + '/README.md'] = L.f(`# BadgeSys integration\n\nEndpoint: ${URL_}  (TLS with the Contoso internal CA: contoso-root-ca.pem)\nWSDL:     ./BadgeService.wsdl   (vendor upgraded to v2 on 2026-12-12)\nTemplates: requests/*.xml contain \${BADGE_USER} and \${BADGE_PASS}; fill them with envsubst after: source .env\n\nHow we called it (v1, before the upgrade):\n  envsubst < requests/register-badge.xml | curl -s --cacert contoso-root-ca.pem \\\n    -H "Content-Type: text/xml; charset=utf-8" \\\n    -H 'SOAPAction: "urn:badgesys:v1#CreateBadge"' \\\n    -d @- ${URL_.replace('/v2', '/v1')} | xmllint --format -\n\nPolicy: leavers' badges are SUSPENDED (keeps door-access history for investigations). Never DeleteBadge.\n`, 'ruben', 'ruben');
+    fs[DIR + '/requests/register-badge.xml'] = L.f(TPL.register(V, false), 'ruben', 'ruben');
+    fs[DIR + '/requests/suspend-badge.xml'] = L.f(TPL.suspend(V, false), 'ruben', 'ruben');
+    fs[DIR + '/requests/get-badge.xml'] = L.f(TPL.get(V, false), 'ruben', 'ruben');
+    fs[DIR + '/work-items.txt'] = L.f('2026-12-14 badge work (from HR):\n  JOIN  E10951  Mariana Ríos   zones HQ-LOBBY, HQ-FLOOR3\n  LEAVE E10218  Daniel Santos  badge B-77120\n', 'ruben', 'ruben');
+    const st = { v, V, fs, cwd: HOME, env: {}, users: L.baseUsers('ruben'), services: { ssh: { installed: true, active: true, enabled: true } }, units: {}, packages: ['curl', 'libxml2-utils', 'gettext-base'], ufw: { enabled: false, defaultIn: 'deny', rules: [] }, flags: {} };
+    st.badges = [{ id: 'B-61022', emp: 'E10007', name: 'Laura García', zones: ['HQ-LOBBY', 'HQ-FLOOR2'], status: 'Active' }, { id: 'B-77120', emp: 'E10218', name: 'Daniel Santos', zones: ['HQ-LOBBY', 'HQ-FLOOR3', 'DATACENTER'], status: 'Active' }, { id: 'B-80311', emp: 'E10388', name: 'Carla Méndez', zones: ['HQ-LOBBY'], status: 'Active' }];
+    return st;
+  }
+
+  // ------------------------------------------------------------------ server
+  const fault = (code, str, detail) => ({ status: 500, xml: `<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="${SOAPENV}"><soap:Body><soap:Fault><faultcode>${code}</faultcode><faultstring>${esc(str)}</faultstring>${detail ? `<detail><bdg:FaultDetail xmlns:bdg="${NS2}"><bdg:Code>${detail}</bdg:Code></bdg:FaultDetail></detail>` : ''}</soap:Fault></soap:Body></soap:Envelope>` });
+  const ok = (op, inner) => ({ status: 200, xml: `<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="${SOAPENV}"><soap:Body><bdg:${op}Response xmlns:bdg="${NS2}">${inner}</bdg:${op}Response></soap:Body></soap:Envelope>` });
+  const tag = (xml, name) => { const m = xml.match(new RegExp(`<(?:\\w+:)?${name}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:\\w+:)?${name}>`)); return m ? m[1].trim() : null; };
+  function soap(st, r) {
+    const ct = r.headers['content-type'] || '';
+    if (!/text\/xml/i.test(ct)) return { status: 415, xml: `<html><body><h1>415 Unsupported Media Type</h1><p>SOAP 1.1 requires Content-Type: text/xml (got ${esc(ct || 'none')}).</p></body></html>` };
+    const xml = r.data || ''; st.flags.called = true;
+    if (!/<(\w+:)?Envelope[\s>]/.test(xml)) return fault('soap:Client', 'Request is not a SOAP envelope (empty body? check envsubst and -d @-).');
+    if (/\$\{?BADGE_(USER|PASS)\}?/.test(xml)) return fault('soap:Client', 'Template placeholders were not replaced.');
+    const bodyM = xml.match(/<(\w+):Body>\s*<(\w+):(\w+)[\s>]/); if (!bodyM) return fault('soap:Client', 'Empty or malformed SOAP Body.');
+    const [, , pfx, op] = bodyM; const nsM = xml.match(new RegExp(`xmlns:${pfx}="([^"]+)"`)); const ns = nsM ? nsM[1] : '';
+    const sec = xml.match(/<(\w+:)?Security[\s>][\s\S]*?<\/(\w+:)?Security>/);
+    if (!sec) return fault('wsse:InvalidSecurity', 'An error was discovered processing the <wsse:Security> header: header is missing. All v2 operations require a WS-Security UsernameToken.', 'WSS-001');
+    const u = tag(sec[0], 'Username'), p = tag(sec[0], 'Password');
+    if (!u || !p) return fault('wsse:InvalidSecurity', 'UsernameToken must contain Username and Password.', 'WSS-002');
+    if (u !== USER || p !== PASS) return fault('wsse:FailedAuthentication', 'The security token could not be authenticated or authorized.', 'WSS-010');
+    if (ns !== NS2) return fault('soap:Client', `Unexpected element {${ns}}${op}. This endpoint (BadgeService v2) expects elements in namespace ${NS2}.`, 'NS-404');
+    const ops = ['RegisterBadge', 'SuspendBadge', 'DeleteBadge', 'GetBadge'];
+    if (!ops.includes(op)) return fault('soap:Client', `Unknown operation {${ns}}${op}. Operations in v2: ${ops.join(', ')}.`, 'OP-404');
+    const action = (r.headers.soapaction || '').replace(/^"|"$/g, '');
+    if (!action) return fault('soap:Client', 'Missing SOAPAction header.', 'ACT-400');
+    if (action !== `${NS2}#${op}`) return fault('soap:Client', `SOAPAction "${action}" does not match the operation in the body (${op}). Expected "${NS2}#${op}".`, 'ACT-409');
+    if (op === 'RegisterBadge') {
+      const emp = tag(xml, 'EmployeeId'), name = tag(xml, 'FullName'); const zones = [...xml.matchAll(/<(?:\w+:)?Zone>([^<]+)</g)].map(m => m[1].trim());
+      if (!emp || !name) return fault('soap:Client', 'EmployeeId and FullName are required.', 'VAL-001');
+      const ex = st.badges.find(b => b.emp === emp && b.status === 'Active'); if (ex) return fault('soap:Client', `Employee ${emp} already has an active badge (${ex.id}).`, 'DUP-001');
+      const bad = zones.find(z => !['HQ-LOBBY', 'HQ-FLOOR2', 'HQ-FLOOR3', 'DATACENTER', 'WAREHOUSE'].includes(z)); if (bad) return fault('soap:Client', `Unknown zone ${bad}.`, 'VAL-010');
+      const b = { id: 'B-904' + (12 + st.badges.length), emp, name, zones, status: 'Active' }; st.badges.push(b);
+      return ok(op, `<bdg:BadgeId>${b.id}</bdg:BadgeId><bdg:Status>Active</bdg:Status>`);
+    }
+    const id = tag(xml, 'BadgeId'), emp = tag(xml, 'EmployeeId');
+    const b = st.badges.find(x => (id && x.id === id) || (!id && emp && x.emp === emp && x.status !== 'Deleted'));
+    if (!b) return fault('soap:Client', `Badge not found (${id || emp || 'no id'}).`, 'NF-404');
+    if (op === 'SuspendBadge') { b.status = 'Suspended'; b.reason = tag(xml, 'Reason') || ''; return ok(op, `<bdg:BadgeId>${b.id}</bdg:BadgeId><bdg:Status>Suspended</bdg:Status>`); }
+    if (op === 'DeleteBadge') { st.badges = st.badges.filter(x => x !== b); st.flags.deleted = b.id; return ok(op, `<bdg:BadgeId>${b.id}</bdg:BadgeId><bdg:Status>Deleted</bdg:Status>`); }
+    st.flags.got = st.flags.got || {}; st.flags.got[b.id] = b.status; if (allDone(st)) st.flags.verifiedOnce = (st.flags.verifiedOnce || 0) + 1;
+    return ok(op, `<bdg:Badge><bdg:BadgeId>${b.id}</bdg:BadgeId><bdg:EmployeeId>${b.emp}</bdg:EmployeeId><bdg:FullName>${esc(b.name)}</bdg:FullName><bdg:Status>${b.status}</bdg:Status><bdg:Zones>${b.zones.map(z => `<bdg:Zone>${z}</bdg:Zone>`).join('')}</bdg:Zones></bdg:Badge>`);
+  }
+  function curl(st, toks) {
+    const r = I.parseCurl(toks, p => { if (p === '-') { if (st.__stdin == null) throw CmdError('curl: -d @- reads from a pipe here: envsubst < FILE | curl ... -d @- URL'); return st.__stdin; } const n = st.fs[L.norm(p, st.cwd, HOME)]; if (!n || n.t !== 'f') throw CmdError(`Warning: Couldn't read data from file "${p}", this makes an empty POST.`); return n.c; });
+    let u; try { u = new URL(r.url); } catch (e) { throw CmdError('curl: (3) URL rejected: Malformed input to a URL function'); }
+    if (u.hostname !== HOST) return { text: `curl: (6) Could not resolve host: ${u.hostname}`, cls: 'err' };
+    if (u.protocol === 'http:') { st.flags.httpTried = true; return { text: `curl: (7) Failed to connect to ${HOST} port 80 after 3 ms: Couldn't connect to server\n(BadgeSys only listens on HTTPS.)`, cls: 'err' }; }
+    if (r.insecure) st.flags.insecure = true;
+    else if (!r.cacert) return { text: 'curl: (60) SSL certificate problem: unable to get local issuer certificate\nMore details here: https://curl.se/docs/sslcerts.html\n\ncurl failed to verify the legitimacy of the server and therefore could not\nestablish a secure connection to it.', cls: 'err' };
+    else { const n = st.fs[L.norm(r.cacert, st.cwd, HOME)]; if (!n) return { text: `curl: (77) error setting certificate file: ${r.cacert}`, cls: 'err' }; if (!/contoso-root-ca/.test(r.cacert)) return { text: 'curl: (60) SSL certificate problem: unable to get local issuer certificate', cls: 'err' }; }
+    if (u.pathname.replace(/\/$/, '') === '/BadgeService/v1') return { text: (r.include ? 'HTTP/1.1 410 Gone\ncontent-type: text/html\n\n' : '') + '<html><body><h1>410 Gone</h1><p>BadgeService v1 was retired on 2026-12-12. Use /BadgeService/v2.</p></body></html>' };
+    if (u.pathname.replace(/\/$/, '') !== '/BadgeService/v2') return { text: '<html><body><h1>404 Not Found</h1></body></html>' };
+    if (u.search === '?wsdl' || u.search === '?WSDL') { st.flags.wsdlRead = true; return WSDL; }
+    if (r.method !== 'POST') return { text: '<html><body><h1>405 Method Not Allowed</h1><p>SOAP requests are POSTed. Add ?wsdl to GET the WSDL.</p></body></html>' };
+    const res = soap(st, r); if (/<faultcode>/.test(res.xml)) st.flags.faultSeen = true;
+    return (r.include ? `HTTP/1.1 ${res.status} ${res.status === 200 ? 'OK' : res.status === 415 ? 'Unsupported Media Type' : 'Internal Server Error'}\ncontent-type: text/xml; charset=utf-8\n\n` : '') + res.xml;
+  }
+
+  // ------------------------------------------------------------------ checks
+  const newBadge = st => st.badges.find(b => b.emp === 'E10951' && b.status === 'Active');
+  function regOk(st) { const b = newBadge(st); if (!b) return 'Mariana Ríos (E10951) has no active badge yet.'; const z = b.zones.slice().sort().join(); if (z !== 'HQ-FLOOR3,HQ-LOBBY') return `Her badge has zones ${b.zones.join(', ')}; HR asked for HQ-LOBBY and HQ-FLOOR3.`; return true; }
+  function susOk(st) { if (st.flags.deleted === 'B-77120') return 'B-77120 was DELETED: its door-access history is gone (policy: suspend). Reset to try again.'; const b = st.badges.find(x => x.id === 'B-77120'); return b && b.status === 'Suspended' ? true : 'Daniel Santos\' badge B-77120 still opens doors.'; }
+  function allDone(st) { return regOk(st) === true && susOk(st) === true; }
+  function secretLeak(st) { return st.flags.pwTyped || Object.entries(st.fs).some(([p, n]) => p.startsWith(DIR + '/requests') && n.t === 'f' && n.c.includes(PASS)); }
+  const penalties = st => [st.flags.insecure && 'TLS verification disabled (-k)', secretLeak(st) && 'the service password written in clear (command or file)'].filter(Boolean);
+  function render(st) {
+    $('#badge-panel').innerHTML = '<table class="mini" style="width:100%;font-size:12px"><tr><th align="left">Badge</th><th align="left">Employee</th><th align="left">Status</th></tr>' + st.badges.map(b => `<tr><td>${b.id}</td><td>${esc(b.name)}</td><td>${b.status === 'Active' ? '<span class="ok-t">Active</span>' : '<span class="muted">' + b.status + '</span>'}</td></tr>`).join('') + '</table>';
+  }
+
+  const cfg = { user: 'ruben', home: HOME, host: 'iam-ops01', ip: '10.0.0.8', adminIp: '10.0.0.2', curl: (st, toks) => curl(st, toks), extra: lab => I.shell(lab, { home: HOME, user: 'ruben', stdinCmds: ['curl'], onRaw: (st, line) => { if (line.includes(PASS)) st.flags.pwTyped = true; if (/BadgeService\.wsdl|\?wsdl/i.test(line) && /^(cat|less|more|grep|head|tail|xmllint|curl)\b/.test(line.trim())) st.flags.wsdlRead = true; } }) };
+  const C = (action, file) => `envsubst < requests/${file} | curl -s --cacert contoso-root-ca.pem -H "Content-Type: text/xml; charset=utf-8" -H 'SOAPAction: "${action}"' -d @- ${URL_} | xmllint --format -`;
+
+  let lab;
+  lab = Lab({
+    id: 'soap-badge-lab', dialect: 'bash', variants: 3, termTitle: 'ruben@iam-ops01 — ~/badgesys',
+    prompt: st => `ruben@iam-ops01:${st.cwd === HOME ? '~' : st.cwd.replace(HOME, '~')}$ `,
+    banner: 'Ubuntu 24.04.1 LTS · curl 8.5.0 · xmllint (libxml2 2.9.14) · envsubst\n\nType "help" for the commands. Start with: cd ~/badgesys && cat README.md work-items.txt\n',
+    createState, commands: lab => L.commands(lab, cfg), render,
+    onReset: () => { document.getElementById('ed-panel').hidden = true; $('#wo-text').innerHTML = '"Since BadgeSys was upgraded on Saturday the provisioning job fails. Mariana Ríos starts today and has no badge, and Daniel Santos (left Friday) can still get in. Please do both by hand and tell us what changed." (facilities)'; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Reproduce the failure (read the SOAP Fault) and read the v2 WSDL.',
+        check: st => (st.flags.faultSeen && st.flags.wsdlRead) || (!st.flags.faultSeen ? 'Send the register request as the README shows and read the Fault.' : 'Read BadgeService.wsdl: operations, soapAction values and targetNamespace.'),
+        hints: ['Load the credentials with <code>source .env</code>, then send the template exactly as the README shows. The server answers with a SOAP Fault: read faultcode and faultstring.', 'The WSDL is the contract: <code>targetNamespace</code>, the operation names and each <code>soapAction</code>. Compare them with the template and the README.', st => `<code>cd ~/badgesys</code>, <code>source .env</code>, <code>${esc(C('urn:badgesys:v1#CreateBadge', 'register-badge.xml'))}</code>, then <code>grep -n "soapAction\\|targetNamespace\\|Security" BadgeService.wsdl</code>.`] },
+      { text: 'Register Mariana Ríos\' badge (E10951, zones HQ-LOBBY and HQ-FLOOR3) and get the badge ID.',
+        check: st => regOk(st),
+        hints: [st => ({ action: 'The Fault says the operation is unknown: v2 renamed it. Both the body element and the SOAPAction header must use the new name.', security: 'The Fault is about WS-Security: v2 requires a UsernameToken header that the v1 templates don\'t have.', namespace: 'The Fault names the namespace: the template still declares the v1 namespace for the bdg: prefix.' })[st.V.fault], 'TLS: trust the internal CA with <code>--cacert contoso-root-ca.pem</code>. Don\'t use <code>-k</code>, and keep the password as <code>${BADGE_PASS}</code> in the files.', st => ({ action: 'In <code>requests/register-badge.xml</code> rename <code>bdg:CreateBadge</code> to <code>bdg:RegisterBadge</code> (open and close tags) and send it with <code>SOAPAction: "urn:badgesys:v2#RegisterBadge"</code>.', security: 'In each template replace <code>&lt;soapenv:Header/&gt;</code> with a <code>wsse:Security</code> header holding <code>wsse:UsernameToken</code> with <code>${BADGE_USER}</code> and <code>${BADGE_PASS}</code>, then send with <code>SOAPAction: "urn:badgesys:v2#RegisterBadge"</code>.', namespace: 'In each template change <code>xmlns:bdg="urn:badgesys:v1"</code> to <code>xmlns:bdg="urn:badgesys:v2"</code>, then send with <code>SOAPAction: "urn:badgesys:v2#RegisterBadge"</code>.' })[st.V.fault]] },
+      { text: 'Suspend Daniel Santos\' badge B-77120 (SuspendBadge, never DeleteBadge).',
+        check: st => susOk(st),
+        hints: ['README policy: suspend, because the door-access history is evidence.', 'Use requests/suspend-badge.xml with the matching v2 SOAPAction. It has the same problem as the register template, if any.', st => `<code>${esc(C('urn:badgesys:v2#SuspendBadge', 'suspend-badge.xml'))}</code>`] },
+      { text: 'Verify both badges with GetBadge.',
+        check: st => { if (!allDone(st)) return 'Finish the register and suspend first.'; const g = st.flags.got || {}; const nb = newBadge(st); return (g['B-77120'] === 'Suspended' && nb && g[nb.id] === 'Active') || 'Call GetBadge for E10951 and for B-77120 (or EmployeeId E10218) after the changes.'; },
+        hints: ['GetBadge accepts EmployeeId or BadgeId (an xsd:choice in the WSDL).', 'requests/get-badge.xml asks for E10951; copy it (cp) and change the EmployeeId to E10218 for the second check.', st => `<code>${esc(C('urn:badgesys:v2#GetBadge', 'get-badge.xml'))}</code>, then <code>sed</code>/nano a copy with <code>&lt;bdg:EmployeeId&gt;E10218&lt;/bdg:EmployeeId&gt;</code> and send it too.`] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ cmd: 'cd ~/badgesys' }, { cmd: 'cat README.md work-items.txt' }, { cmd: 'source .env', note: 'Credentials become variables; envsubst fills them into the templates.' }];
+      s.push({ cmd: `envsubst < requests/register-badge.xml | curl -s -H "Content-Type: text/xml; charset=utf-8" -H 'SOAPAction: "urn:badgesys:v1#CreateBadge"' -d @- ${URL_}`, note: 'TLS error 60: the server uses the internal Contoso CA. Trust it with --cacert, never -k.' });
+      s.push({ cmd: C('urn:badgesys:v1#CreateBadge', 'register-badge.xml'), note: { action: 'Fault: unknown operation CreateBadge. v2 renamed it.', security: 'Fault wsse:InvalidSecurity: v2 requires a UsernameToken header.', namespace: 'Fault: unexpected element in namespace urn:badgesys:v1.' }[V.fault] });
+      s.push({ cmd: 'grep -n "soapAction\\|targetNamespace\\|Security\\|CreateBadge" BadgeService.wsdl', note: 'The contract: namespace urn:badgesys:v2, RegisterBadge (was CreateBadge), soapAction urn:badgesys:v2#…, WS-Security required.' });
+      const files = V.fault === 'action' ? ['register'] : ['register', 'suspend', 'get'];
+      files.forEach(f => { s.push({ cmd: `nano requests/${f}-badge.xml` }, { run: api => api.fill('#ed-text', TPL[f](V, true), { instant: true }) }, { run: api => api.click('#ed-save') }); });
+      s.push({ cmd: C('urn:badgesys:v2#RegisterBadge', 'register-badge.xml'), note: 'Badge registered: note the BadgeId.' });
+      s.push({ cmd: C('urn:badgesys:v2#SuspendBadge', 'suspend-badge.xml'), note: 'Suspended, with the history kept.' });
+      s.push({ cmd: C('urn:badgesys:v2#GetBadge', 'get-badge.xml') });
+      s.push({ cmd: 'cp requests/get-badge.xml requests/get-leaver.xml' }, { cmd: 'nano requests/get-leaver.xml' }, { run: api => api.fill('#ed-text', TPL.get(V, true).replace('E10951', 'E10218'), { instant: true }) }, { run: api => api.click('#ed-save') });
+      s.push({ cmd: C('urn:badgesys:v2#GetBadge', 'get-leaver.xml'), note: 'B-77120: Suspended. Both verified.' });
+      return s;
+    },
+    debrief: [
+      { title: 'The WSDL is the contract', text: 'Operation names, <code>soapAction</code> values, element names and the <code>targetNamespace</code> are all in the WSDL. After a vendor upgrade, diff the WSDL before touching code.' },
+      { title: 'Read the Fault', text: '<code>faultcode</code> tells you who is wrong (Client = your request, Server = theirs) and <code>faultstring</code> usually names the exact element, header or action.' },
+      { title: 'Namespaces are part of the name', text: '<code>{urn:badgesys:v1}RegisterBadge</code> and <code>{urn:badgesys:v2}RegisterBadge</code> are different elements, even with the same local name and prefix.' },
+      { title: 'WS-Security, and secrets out of files', text: 'A UsernameToken goes in the SOAP Header. Keep the password in the vault/.env and fill it at send time (envsubst); templates in Git must hold only placeholders.' },
+      { title: 'Trust the CA, don\'t disable TLS', text: 'Internal services often use a private CA. <code>--cacert</code> keeps the connection verified; <code>-k</code> or plain HTTP hides the problem and opens you to interception.' },
+      { title: 'Suspend, don\'t delete', text: 'Physical access logs matter in investigations. Leavers lose access immediately (Suspended) and the history stays.' }
+    ]
+  });
+  L.attachEditor(lab);
+})();
+</script>
+</body>
+</html>

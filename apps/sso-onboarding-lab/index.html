@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: Onboard a business app to SSO — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .ob-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .ob-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .ob-card label.chk { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 4px 0; }
+  .ob-grid { display: grid; grid-template-columns: 160px 1fr; gap: 6px 10px; align-items: start; font-size: 13px; }
+  .ob-grid input[type=text], .ob-grid select, .ob-grid textarea, .ob-card textarea, .ob-card select { width: 100%; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+  .ob-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .ob-attrs { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; }
+  .ob-doc { border: 1px solid var(--border); border-radius: 6px; padding: 14px 18px; background: var(--bg); font-size: 13px; }
+  .ob-doc h2 { font-size: 17px; margin: 0 0 6px; } .ob-doc h4 { margin: 12px 0 4px; font-size: 13.5px; }
+  .ob-small { font-size: 12px; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 34</div>
+    <h1>Lab: Onboard a business app to SSO</h1>
+    <p>Finance wants single sign-on for TravelDesk, a new vendor app, "by Friday". Turn the request into something the platform team can build: the right intake questions, a protocol decision that fits what the vendor supports, a user story with testable acceptance criteria, and a complete change request. Then export a one-page solution design.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~15 min</span><span class="pill">Solution design · SAML/OIDC/SCIM · stakeholders · change management</span><span class="pill">3 randomized vendors</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> the consulting side of identity integration: intake questions that surface the real requirements (attributes, approvers, deprovisioning, MFA, data classification), choosing between SAML, OIDC + SCIM and saying "not as is" to LDAP bind from a vendor cloud. It also covers writing testable acceptance criteria, filing a safe change request, and not promising a date before the vendor delivers.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="ob-card"><h3>1 · Intake questions to send to Finance and the vendor</h3><div id="questions"></div></div>
+
+        <div class="ob-card"><h3>2 · Integration decision</h3>
+          <select id="decision"><option value="">— choose —</option><option value="saml-jit">SAML 2.0 SSO, access by IdP group assignment, JIT accounts + monthly deprovisioning report</option><option value="oidc-scim">OIDC (authorization code) SSO + SCIM 2.0 provisioning from the IdP</option><option value="saml-only">SAML 2.0 SSO only (no provisioning or deprovisioning process)</option><option value="ldap-direct">Allow LDAP bind from the vendor cloud to our directory</option><option value="reject-ldap">Not approved as is: require the vendor's SAML/OIDC tier, or an interim LDAPS proxy with a read-only account and a signed risk acceptance</option></select>
+          <div class="ob-small" style="margin:8px 0 4px">Justification (for the architecture review)</div>
+          <textarea id="justif" rows="3"></textarea>
+        </div>
+
+        <div class="ob-card"><h3>3 · User story</h3>
+          <div class="ob-grid">
+            <label for="us-as">As a</label><input type="text" id="us-as" />
+            <label for="us-want">I want</label><input type="text" id="us-want" />
+            <label for="us-so">so that</label><input type="text" id="us-so" />
+            <label for="us-ac">Acceptance criteria (one per line)</label><textarea id="us-ac" rows="5"></textarea>
+          </div>
+        </div>
+
+        <div class="ob-card"><h3>4 · Change request CHG-6188 (platform team)</h3>
+          <div class="ob-grid">
+            <label>Attributes / claims</label><div class="ob-attrs" id="attrs"></div>
+            <label for="cr-group">Access via group</label><input type="text" id="cr-group" placeholder="e.g. app-traveldesk-users" />
+            <label for="cr-test">Test users (one per line)</label><textarea id="cr-test" rows="2"></textarea>
+            <label for="cr-rollback">Rollback plan</label><textarea id="cr-rollback" rows="2"></textarea>
+            <label for="cr-date">Go-live</label><select id="cr-date"><option value="">— choose —</option><option value="friday">Friday 2026-12-18, as Finance asked</option><option value="uat">After the vendor confirms the configuration and UAT passes (target 2027-01-12)</option></select>
+            <label>Extras</label><label class="chk"><input type="checkbox" id="cr-shared" /> Create a shared admin login for Finance (traveldesk-admin@contoso.com) so they can manage users themselves</label>
+          </div>
+          <div class="ob-row"><button class="btn primary" id="submit" type="button">Submit change request &amp; export solution design</button><span id="msg" class="ob-small"></span></div>
+        </div>
+
+        <div class="ob-card" id="design-card" hidden><h3>Solution design (one page)</h3><div class="ob-row" style="margin-top:0"><a class="btn" id="download" download="TravelDesk-SSO-solution-design.html">Download HTML</a><span class="muted ob-small">Use it as an interview artifact: it shows how you turn a request into a design.</span></div><div class="ob-doc" id="design" style="margin-top:8px"></div></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3>Request from Finance</h3><p style="font-size:13.5px">"We signed TravelDesk for the whole Finance team (about 60 people) plus 4 travel admins. Please set up SSO <b>by Friday</b> so people stop using separate passwords." (Finance director, business owner)</p></div>
+        <div class="panel"><h3>Vendor capability sheet</h3><div id="vendor" style="font-size:13px"></div></div>
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 34 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script>
+(function () {
+  const esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const VARIANTS = [
+    { key: 'saml', decision: 'saml-jit', sheet: '<b>SSO:</b> SAML 2.0 (SP metadata URL provided; signed assertions).<br><b>Provisioning:</b> none. Accounts are created just-in-time on first SSO login.<br><b>Deprovisioning:</b> manual in the TravelDesk admin UI; user report export (CSV).<br><b>MFA:</b> delegated to the IdP.' },
+    { key: 'scim', decision: 'oidc-scim', sheet: '<b>SSO:</b> OpenID Connect (authorization code) or SAML 2.0.<br><b>Provisioning:</b> SCIM 2.0 at <code>/scim/v2</code> (Users, Groups), bearer token.<br><b>Deprovisioning:</b> via SCIM <code>active=false</code>.<br><b>MFA:</b> delegated to the IdP.' },
+    { key: 'ldap', decision: 'reject-ldap', sheet: '<b>Authentication:</b> LDAP bind to your directory (LDAPS 636) from our cloud IP range 203.0.113.0/24.<br><b>SAML/OIDC:</b> only on the Enterprise plan (+$4/user/month).<br><b>Provisioning:</b> none.<br><b>MFA:</b> not supported with LDAP bind.' }
+  ];
+  const Q = [['attrs', 'Which user attributes does TravelDesk need (email, name, employee ID, cost center, role)?', true], ['approver', 'Who approves access, and who is the accountable business owner?', true], ['leavers', 'How are leavers and movers removed (provisioning / deprovisioning)?', true], ['mfa', 'Can MFA be enforced (through the IdP)?', true], ['data', 'What data will TravelDesk hold (passport numbers, card data)? What is its classification?', true], ['shared', 'Can Finance use one shared login to save licenses?', false], ['admin', 'Can we give the vendor one of our admin accounts so they can configure it?', false], ['tls', 'Can the vendor skip TLS on the callback URL during testing to go faster?', false]];
+  const ATTRS = [['email', 'email'], ['givenName', 'givenName'], ['surname', 'surname'], ['employeeId', 'employeeId'], ['costCenter', 'costCenter'], ['groups', 'groups'], ['password', 'password hash'], ['homeAddress', 'homeAddress']];
+
+  function createState(v) { return { v, V: VARIANTS[v], flags: {}, exported: false }; }
+  const val = s => $(s).value.trim(); const lines = s => $(s).value.split('\n').map(x => x.trim()).filter(Boolean);
+  function render(st) { }
+  function onReset(st) {
+    $('#vendor').innerHTML = st.V.sheet;
+    $('#questions').innerHTML = Q.map(([k, t]) => `<label class="chk"><input type="checkbox" id="q-${k}" data-q="${k}"> <span>${esc(t)}</span></label>`).join('');
+    $('#attrs').innerHTML = ATTRS.map(([k, l]) => `<label><input type="checkbox" id="a-${k}"> ${l}</label>`).join('');
+    ['#decision', '#justif', '#us-as', '#us-want', '#us-so', '#us-ac', '#cr-group', '#cr-test', '#cr-rollback', '#cr-date'].forEach(s => { $(s).value = ''; }); $('#cr-shared').checked = false; $('#msg').textContent = ''; $('#design-card').hidden = true;
+  }
+
+  // ------------------------------------------------------------------ checks
+  const checked = id => $(id).checked;
+  function qOk() { const bad = Q.filter(q => !q[2] && checked('#q-' + q[0])); if (bad.length) return `"${bad[0][1]}" shouldn't be on the list: it proposes something you would never approve.`; const miss = Q.filter(q => q[2] && !checked('#q-' + q[0])); if (miss.length) return `You are missing ${miss.length} key question(s): think attributes, approvals, leavers, MFA and data.`; return true; }
+  function decOk(st) { const d = $('#decision').value; if (!d) return 'Choose an integration approach.'; if (d !== st.V.decision) return { 'saml-only': 'SSO without a deprovisioning process leaves JIT accounts of leavers active in the app forever.', 'ldap-direct': 'Opening the directory to LDAP binds from a vendor cloud sends passwords off-site and bypasses MFA.', 'saml-jit': 'Does the vendor support that? Check the capability sheet.', 'oidc-scim': 'Does the vendor support that? Check the capability sheet.', 'reject-ldap': 'The vendor supports a standard protocol: there is no reason to reject it.' }[d]; if (val('#justif').length < 60) return 'Write a justification of at least 60 characters for the architecture review.'; return true; }
+  function storyOk() { if (!val('#us-as') || !val('#us-want') || !val('#us-so')) return 'Complete "As a … I want … so that …".'; const ac = lines('#us-ac'); if (ac.length < 3) return 'Write at least 3 acceptance criteria.'; const all = ac.join(' ').toLowerCase(); if (!/leav|deprovision|remov|disable|deactivat/.test(all)) return 'One criterion must cover leavers (access removed).'; if (!/mfa|multi-factor|second factor/.test(all)) return 'One criterion must cover MFA.'; return true; }
+  function crOk(st) {
+    if (checked('#a-password') || checked('#a-homeAddress')) return 'Don\'t send attributes the app doesn\'t need (and never password data). Data minimization.';
+    const need = ['email', 'givenName', 'surname', 'groups'].concat(st.V.key === 'scim' ? ['employeeId'] : []); const miss = need.filter(a => !checked('#a-' + a)); if (miss.length) return `Missing attribute(s): ${miss.join(', ')}${st.V.key === 'scim' ? ' (SCIM matches people on employeeId → externalId)' : ''}.`;
+    if (!/^app-/.test(val('#cr-group'))) return 'Access should come from a dedicated group (naming standard: app-…).';
+    if (lines('#cr-test').length < 2) return 'List at least 2 test users (for example a Finance user and a travel admin).';
+    if (val('#cr-rollback').length < 20) return 'Describe the rollback (for example: disable the enterprise app and re-enable local logins).';
+    if ($('#cr-date').value !== 'uat') return $('#cr-date').value === 'friday' ? 'Don\'t commit to Friday before the vendor confirms its side and UAT passes. Set expectations instead.' : 'Choose the go-live.';
+    if (checked('#cr-shared')) return 'A shared admin login has no individual accountability and can\'t be offboarded. Give the 4 travel admins named admin roles via a group.';
+    return true;
+  }
+  const ready = st => [qOk(), decOk(st), storyOk(), crOk(st)].every(x => x === true);
+
+  function designHtml(st) {
+    const dec = $('#decision').selectedOptions[0].textContent; const qs = Q.filter(q => checked('#q-' + q[0])).map(q => q[1]); const attrs = ATTRS.filter(([k]) => checked('#a-' + k)).map(a => a[1]);
+    return `<h2>TravelDesk: SSO solution design</h2><div class="ob-small">CHG-6188 · prepared by Ruben de la Garza · 2026-12-14 · business owner: Finance director</div>
+<h4>Context</h4><p>Finance (about 60 users and 4 travel admins) adopts TravelDesk and asked for SSO by Friday. Vendor capabilities: ${st.V.sheet.replace(/<br>/g, ' ')}</p>
+<h4>Decision</h4><p><b>${esc(dec)}</b></p><p>${esc(val('#justif'))}</p>
+<h4>Requirements gathered</h4><ul>${qs.map(q => `<li>${esc(q)}</li>`).join('')}</ul>
+<h4>User story</h4><p>As a ${esc(val('#us-as'))}, I want ${esc(val('#us-want'))}, so that ${esc(val('#us-so'))}.</p><ul>${lines('#us-ac').map(a => `<li>${esc(a)}</li>`).join('')}</ul>
+<h4>Implementation</h4><ul><li>Claims / attributes: ${attrs.map(esc).join(', ')}</li><li>Access: members of <code>${esc(val('#cr-group'))}</code> (requested through the access portal, approved by the business owner)</li><li>Test users: ${lines('#cr-test').map(esc).join(', ')}</li><li>Rollback: ${esc(val('#cr-rollback'))}</li><li>Go-live: after vendor confirmation and UAT (target 2027-01-12)</li></ul>`;
+  }
+
+  let lab;
+  lab = Lab({
+    id: 'sso-onboarding-lab', variants: 3, terminal: null, createState, render, onReset,
+    score: st => 100 - (st.flags.shared ? 25 : 0),
+    objectives: [
+      { text: 'Ask the intake questions that matter, and none you would never approve.', check: () => qOk(), hints: ['Think of what the platform team needs to build it, and what audit and security will ask later.', 'Five questions are essential: attributes, approver/owner, leavers, MFA, data classification.', 'Tick the first five; leave the shared login, admin account and TLS ones unticked.'] },
+      { text: 'Choose the integration that fits what the vendor supports, and justify it.', check: st => decOk(st), hints: ['Read the vendor capability sheet: protocols, provisioning, deprovisioning.', st => ({ saml: 'SAML only, accounts created just-in-time, no provisioning API: SSO plus a process for leavers.', scim: 'OIDC and SCIM are both supported: SSO and automatic provisioning/deprovisioning.', ldap: 'LDAP bind from the vendor\'s cloud means sending our users\' passwords to the internet, with no MFA.' })[st.V.key], st => ({ saml: 'Choose "SAML 2.0 SSO, access by IdP group assignment, JIT accounts + monthly deprovisioning report".', scim: 'Choose "OIDC (authorization code) SSO + SCIM 2.0 provisioning".', ldap: 'Choose "Not approved as is…".' })[st.V.key] + ' Justification: at least 60 characters.'] },
+      { text: 'Write the user story with at least 3 testable acceptance criteria (including leavers and MFA).', check: () => storyOk(), hints: ['Acceptance criteria are things a tester can verify with yes/no.', 'Cover: sign-in works through SSO, MFA is enforced, leavers lose access, only the group gets in.', 'Example: "Given a member of app-traveldesk-users, SSO login succeeds" · "MFA is required at sign-in" · "A leaver removed from the group can\'t sign in within 24 h".'] },
+      { text: 'Complete a safe change request: minimal attributes, group-based access, test users, rollback, a realistic go-live, no shared accounts.', check: st => crOk(st), hints: ['Send only the attributes the app needs.', st => `Attributes: email, givenName, surname, groups${st.V.key === 'scim' ? ', employeeId' : ''}. Group: app-traveldesk-users. Two test users, a rollback plan.`, 'Go-live after vendor confirmation and UAT; no shared admin login.'] },
+      { text: 'Submit the change request and export the one-page solution design.', check: st => st.exported || (ready(st) ? 'Press Submit change request & export solution design.' : 'Finish the sections above first.'), hints: ['The export is built from what you wrote.', 'Everything above must be green first.', 'Press the Submit button.'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [];
+      s.push({ note: 'Questions that surface the real requirements.' }); Q.filter(q => q[2]).forEach(q => s.push({ run: api => api.check('#q-' + q[0], true) }));
+      s.push({ note: { saml: 'SAML is supported, but nothing removes accounts: add a deprovisioning process.', scim: 'Best case: OIDC for sign-in, SCIM so leavers are removed automatically.', ldap: 'LDAP bind from the vendor cloud sends passwords off-site and skips MFA: not as is.' }[V.key], run: api => api.fill('#decision', V.decision) });
+      s.push({ run: api => api.fill('#justif', { saml: 'Vendor supports SAML only; JIT accounts are not removed automatically, so access is controlled by IdP group assignment and a monthly report reconciles leavers.', scim: 'Vendor supports OIDC and SCIM 2.0: SSO with MFA from the IdP, and automatic provisioning and deprovisioning (active=false) driven by group membership.', ldap: 'LDAP bind from the vendor cloud exposes directory passwords to the internet and cannot enforce MFA; require the Enterprise plan with SAML, or an interim LDAPS proxy with a read-only account and signed risk acceptance.' }[V.key], { instant: true }) });
+      s.push({ note: 'A user story with testable criteria.', run: api => api.fill('#us-as', 'Finance employee', { instant: true }) }, { run: api => api.fill('#us-want', 'to sign in to TravelDesk with my Contoso account', { instant: true }) }, { run: api => api.fill('#us-so', 'I don\'t manage another password and access follows my role', { instant: true }) });
+      s.push({ run: api => api.fill('#us-ac', 'Members of app-traveldesk-users can sign in through SSO\nMFA is required at sign-in\nUsers outside the group are denied\nA leaver removed from the group loses access within 24 hours', { instant: true }) });
+      s.push({ note: 'Minimal attributes, group-based access, a rollback and a realistic date.' }); ['email', 'givenName', 'surname', 'groups'].concat(V.key === 'scim' ? ['employeeId'] : []).forEach(a => s.push({ run: api => api.check('#a-' + a, true) }));
+      s.push({ run: api => api.fill('#cr-group', 'app-traveldesk-users', { instant: true }) }, { run: api => api.fill('#cr-test', 'test.finance01@contoso.com\ntest.traveladmin01@contoso.com', { instant: true }) }, { run: api => api.fill('#cr-rollback', 'Disable the TravelDesk enterprise app and re-enable local logins in the vendor admin UI', { instant: true }) }, { run: api => api.fill('#cr-date', 'uat') });
+      s.push({ note: 'Submit and export the one-page design.', run: api => api.click('#submit') });
+      return s;
+    },
+    debrief: [
+      { title: 'Intake drives the design', text: 'Attributes, approvers, leavers, MFA and data classification decide the protocol, the provisioning model and the risk. Asking them up front avoids rework after go-live.' },
+      { title: 'SSO is half the job', text: 'Sign-in without deprovisioning leaves leavers\' accounts alive. SCIM solves it; without SCIM, control access by group and reconcile regularly.' },
+      { title: 'Know when to say "not as is"', text: 'LDAP bind from a vendor cloud ships passwords off-site and bypasses MFA. Offer the alternatives (the vendor\'s SAML tier, a proxy with a risk acceptance) instead of a flat no.' },
+      { title: 'Testable acceptance criteria', text: 'Criteria a tester can verify ("a leaver loses access within 24 h") turn a request into something that can be signed off.' },
+      { title: 'Manage the date', text: 'Committing to Friday before the vendor delivers metadata and UAT passes sets up a failed launch. Share a realistic plan and what it depends on.' }
+    ]
+  });
+  $('#submit').addEventListener('click', () => { const st = lab.state; if (checked('#cr-shared')) st.flags.shared = true; if (!ready(st)) { $('#msg').innerHTML = '<span class="bad-t">Not ready: check the open objectives.</span>'; lab.refresh(); return; } const html = designHtml(st); $('#design').innerHTML = html; $('#design-card').hidden = false; $('#download').href = URL.createObjectURL(new Blob([`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>TravelDesk SSO solution design</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;line-height:1.5;color:#1f2328}h2{margin-bottom:4px}h4{margin:18px 0 4px}code{background:#f3f4f6;padding:0 4px;border-radius:4px}</style></head><body>${html}</body></html>`], { type: 'text/html' })); st.exported = true; $('#msg').innerHTML = '<span class="ok-t">CHG-6188 submitted to the platform team.</span>'; lab.refresh(); });
+  document.querySelector('.lab-main').addEventListener('change', () => { const st = lab.state; if (checked('#cr-shared')) st.flags.shared = true; st.exported = false; lab.refresh(); });
+})();
+</script>
+</body>
+</html>

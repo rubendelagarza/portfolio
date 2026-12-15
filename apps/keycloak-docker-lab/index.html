@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: Keycloak in Docker for production — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .kc-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-top: 14px; }
+  .kc-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .kc-grid { display: grid; grid-template-columns: 170px 1fr; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .kc-grid input[type=text], .kc-grid textarea, .kc-grid select { width: 100%; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+  .kc-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .kc-sec { font-weight: 600; font-size: 13px; margin: 12px 0 6px; border-top: 1px solid var(--border); padding-top: 8px; }
+  .kc-res { margin-top: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 13px; }
+  .kc-res.ok { border-color: var(--success); } .kc-res.bad { border-color: var(--danger); }
+  .kc-off { opacity: .45; pointer-events: none; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 31</div>
+    <h1>Lab: Keycloak in Docker for production</h1>
+    <p>A colleague started a Keycloak stack for Pulse, an internal app, and moved to another team. Make the Compose stack fit for production (database, hostname and proxy, admin bootstrap), then create the realm, client and role, and get Pulse logging in with the role in its token.</p>
+    <div class="lab-meta"><span class="pill">Intermediate–Advanced</span><span class="pill">~18 min</span><span class="pill">Keycloak 26 · Docker Compose · OIDC client · RBAC</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> running an identity provider in containers properly: <code>start</code> vs <code>start-dev</code>, an external Postgres with a healthcheck instead of the embedded dev database, hostname and proxy headers behind a TLS reverse proxy, a bootstrap admin from a secret, no published admin port, and an OIDC client with exact redirect URIs and a realm role mapped into the token.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div id="lab-terminal"></div>
+        <div id="editor-slot"></div>
+
+        <div class="kc-card" id="kc-console">
+          <h3>Keycloak admin console · https://sso.contoso.com/admin</h3>
+          <div id="kc-state" style="font-size:13px"></div>
+          <div id="kc-body">
+            <div class="kc-sec">Realms</div>
+            <div class="kc-row"><input type="text" id="kc-realm" value="contoso" style="width:160px" /><button class="btn" id="kc-realm-create" type="button">Create realm</button><span id="kc-realms" class="muted"></span></div>
+            <div class="kc-sec">Clients (realm contoso)</div>
+            <div class="kc-grid">
+              <label for="kc-cid">Client ID</label><input type="text" id="kc-cid" value="pulse" />
+              <label for="kc-auth">Client authentication</label><select id="kc-auth"><option value="off">Off (public client)</option><option value="on">On (confidential client)</option></select>
+              <label for="kc-redirect">Valid redirect URIs</label><input type="text" id="kc-redirect" placeholder="https://..." />
+              <label for="kc-mapper">Realm roles in ID token</label><span><input type="checkbox" id="kc-mapper" /> <span class="muted" style="font-size:12px">mapper "realm roles" → claim <code>realm_access.roles</code>, add to ID token</span></span>
+            </div>
+            <div class="kc-row"><button class="btn" id="kc-client-save" type="button">Save client</button></div>
+            <div class="kc-sec">Realm roles and users</div>
+            <div class="kc-row"><input type="text" id="kc-role" value="pulse-editor" style="width:160px" /><button class="btn" id="kc-role-create" type="button">Create role</button><span>Assign to user</span><select id="kc-user"><option value="ana">ana.lopez</option><option value="luis">luis.ortega</option></select><button class="btn" id="kc-assign" type="button">Assign role</button></div>
+            <div class="kc-sec">Test</div>
+            <div class="kc-row"><button class="btn primary" id="kc-test" type="button">Open Pulse and sign in as ana.lopez</button></div>
+            <div id="kc-msg" style="font-size:12.5px;margin-top:6px"></div>
+            <div id="kc-result"></div>
+          </div>
+        </div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3 id="wo-title">Ticket</h3><p style="font-size:14px" id="wo-text"></p><p class="muted" style="font-size:12px;margin:0">Stack in <code>/srv/sso</code> (<code>compose.yaml</code>, <code>.env</code>, <code>Caddyfile</code>). Edit with nano; apply with <code>docker compose up -d</code>.</p></div>
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+        <div class="panel"><h3>Pulse integration sheet</h3><div style="font-size:12.5px">Issuer: <code>https://sso.contoso.com/realms/contoso</code><br>Client ID: <code>pulse</code> (confidential)<br>Redirect URI: <code>https://pulse.contoso.com/oidc/callback</code><br>Editors need the realm role <code>pulse-editor</code> in the ID token.</div></div>
+        <div class="panel"><h3>Containers</h3><div id="dk-panel"></div></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 31 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/linux-sim.js"></script>
+<script src="../../assets/container-sim.js"></script>
+<script>
+(function () {
+  const L = LinuxSim, CS = ContainerSim, { CmdError } = Lab, esc = Lab.util.esc;
+  const HOME = '/home/ruben', DIR = '/srv/sso', FILE = DIR + '/compose.yaml', HOSTN = 'https://sso.contoso.com', REDIRECT = 'https://pulse.contoso.com/oidc/callback';
+  const DBPW = 'pg-Kc7v-2026-q4', ADMPW = 'tmp-Adm1n-9xQ2-rotate';
+  const $ = s => document.querySelector(s);
+  document.getElementById('editor-slot').innerHTML = L.editorHtml();
+  const VARIANTS = [{ fault: 'proxy' }, { fault: 'admin' }, { fault: 'devmode' }];
+
+  function composeText(V, fixed) {
+    const f = !fixed && V.fault;
+    const kcEnv = [];
+    if (f !== 'devmode') kcEnv.push('      KC_DB: postgres', '      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak', '      KC_DB_USERNAME: keycloak', '      KC_DB_PASSWORD: ${KC_DB_PASSWORD}');
+    if (f === 'proxy') kcEnv.push('      KC_HOSTNAME_STRICT: "false"');
+    else kcEnv.push(`      KC_HOSTNAME: ${HOSTN}`, '      KC_PROXY_HEADERS: xforwarded');
+    kcEnv.push('      KC_HTTP_ENABLED: "true"', '      KC_HEALTH_ENABLED: "true"');
+    if (f === 'admin') kcEnv.push('      KC_BOOTSTRAP_ADMIN_USERNAME: admin', '      KC_BOOTSTRAP_ADMIN_PASSWORD: admin');
+    else kcEnv.push('      KC_BOOTSTRAP_ADMIN_USERNAME: tmp-admin', '      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD}');
+    const pgHc = f === 'devmode' ? '' : '    healthcheck:\n      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]\n      interval: 5s\n      timeout: 3s\n      retries: 10\n';
+    const deps = f === 'devmode' ? '' : '    depends_on:\n      postgres:\n        condition: service_healthy\n';
+    return `services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: keycloak
+      POSTGRES_USER: keycloak
+      POSTGRES_PASSWORD: \${KC_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+${pgHc}
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: ${f === 'devmode' ? 'start-dev' : 'start'}
+    environment:
+${kcEnv.join('\n')}
+${f === 'admin' ? '    ports:\n      - "8080:8080"\n' : ''}${deps}
+  proxy:
+    image: caddy:2.8-alpine
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - keycloak
+
+volumes:
+  pgdata:
+`.replace(/\n\n\n+/g, '\n\n');
+  }
+
+  // ------------------------------------------------------------------ compose model
+  function load(st) {
+    const n = L.get(st, FILE); if (!n) return { err: 'no configuration file provided: not found' };
+    const envN = L.get(st, DIR + '/.env'); const vars = CS.dotenv(envN ? envN.c : '');
+    const ip = CS.interpolate(n.c, vars);
+    let doc; try { doc = CS.yaml(ip.text); } catch (e) { return { err: e.message }; }
+    if (!doc || !doc.services || typeof doc.services !== 'object') return { err: 'validating compose.yaml: services must be a mapping' };
+    const S = {}; Object.entries(doc.services).forEach(([k, v]) => { S[k] = CS.composeService(v); S[k].command = v && v.command !== undefined ? (Array.isArray(v.command) ? v.command.join(' ') : String(v.command)) : ''; });
+    for (const need of ['postgres', 'keycloak', 'proxy']) if (!S[need]) return { err: `(This lab expects the services postgres, keycloak and proxy; "${need}" is missing.)` };
+    for (const [k, s] of Object.entries(S)) for (const d of Object.keys(s.deps)) if (!S[d]) return { err: `service "${k}" depends on undefined service "${d}": invalid compose project` };
+    return { S, vars, missing: ip.missing, text: ip.text, raw: n.c };
+  }
+  function analyse(c) {
+    const k = c.S.keycloak, p = c.S.postgres, e = k.env; const cmd = k.command.trim();
+    const dev = /^start-dev\b/.test(cmd); const start = /^start(\s|$)/.test(cmd);
+    const db = (e.KC_DB || (dev ? 'dev-file' : 'dev-file'));
+    const dbOk = e.KC_DB === 'postgres' && /^jdbc:postgresql:\/\/postgres:5432\/keycloak$/.test(e.KC_DB_URL || '') && e.KC_DB_USERNAME === 'keycloak' && !!e.KC_DB_PASSWORD && e.KC_DB_PASSWORD === p.env.POSTGRES_PASSWORD;
+    const hcOk = !!p.healthcheck && /pg_isready/.test(p.hcTest); const waits = k.deps.postgres === 'service_healthy';
+    const strictOff = String(e.KC_HOSTNAME_STRICT).toLowerCase() === 'false';
+    const hostOk = (e.KC_HOSTNAME || '').replace(/\/$/, '') === HOSTN; const proxyOk = e.KC_PROXY_HEADERS === 'xforwarded' || e.KC_PROXY_HEADERS === 'forwarded';
+    const adminUser = e.KC_BOOTSTRAP_ADMIN_USERNAME, adminPw = e.KC_BOOTSTRAP_ADMIN_PASSWORD; const rawPwLiteral = /KC_BOOTSTRAP_ADMIN_PASSWORD:\s*(?!\$\{)\S+/.test(c.raw);
+    const weakAdmin = !adminPw || ['admin', 'password', 'keycloak', 'changeme'].includes(String(adminPw).toLowerCase()) || rawPwLiteral;
+    const published = k.ports.some(x => x.host);
+    return { dev, start, cmd, db, dbOk, hcOk, waits, strictOff, hostOk, proxyOk, weakAdmin, published, adminUser };
+  }
+  function up(st) {
+    const c = load(st); if (c.err) throw CmdError(c.err);
+    const a = analyse(c); const S = c.S;
+    st.dk.containers = st.dk.containers.filter(x => !x.project);
+    if (!st.dk.networks.some(n => n.name === 'sso_default')) st.dk.networks.push({ name: 'sso_default', driver: 'bridge', project: true, subnet: '172.22.0.0/16' });
+    if (!st.dk.volumes.some(v => v.name === 'sso_pgdata')) st.dk.volumes.push({ name: 'sso_pgdata', driver: 'local' });
+    const mk = (name, s, extra) => { const ct = Object.assign({ id: CS.hex('sso' + name + (st.dk.seq++), 12), name: `sso-${name}-1`, service: name, project: true, image: s.image, cmd: [], ports: s.ports.filter(p => p.host).map(p => ({ host: p.host, cont: p.cont })), mounts: [], env: s.env, network: 'sso_default', networks: ['sso_default'], restart: s.restart, status: 'running', logs: [], restarts: 0, ip: '172.22.0.' + (2 + Object.keys(S).indexOf(name)), createdAgo: 'Less than a second ago', upFor: 'Less than a second' }, extra || {}); st.dk.containers.push(ct); return ct; };
+    const lines = [' ✔ Network sso_default         Created'];
+    const pg = mk('postgres', S.postgres, { cmd: ['postgres'], logs: ['PostgreSQL init process complete; ready for start up.', '2026-12-14 17:20:04.218 UTC [1] LOG:  starting PostgreSQL 16.6 on x86_64-pc-linux-musl', '2026-12-14 17:20:04.230 UTC [1] LOG:  database system is ready to accept connections'] });
+    if (!S.postgres.env.POSTGRES_PASSWORD) { pg.status = 'exited'; pg.exit = 1; pg.logs = ['Error: Database is uninitialized and superuser password is not specified.']; }
+    if (a.hcOk && pg.status === 'running') pg.health = 'healthy';
+    lines.push(` ${pg.status === 'running' ? '✔' : '✘'} Container sso-postgres-1    ${a.waits && a.hcOk ? 'Healthy' : pg.status === 'running' ? 'Started' : 'Error'}`);
+    const kc = mk('keycloak', S.keycloak, { cmd: ['/opt/keycloak/bin/kc.sh', ...a.cmd.split(/\s+/)] });
+    const L0 = ['Appending additional Java properties to JAVA_OPTS', `Updating the configuration and installing your custom providers, if any. Please wait.`, `2026-12-14 17:20:11,402 INFO  [io.quarkus.deployment.QuarkusAugmentor] (main) Quarkus augmentation completed in 6114ms`];
+    const ok = [`2026-12-14 17:20:19,880 INFO  [org.keycloak.quarkus.runtime.hostname.HostnameV2PropertyMappers] (main) ${a.hostOk ? `Hostname: ${HOSTN}` : 'Hostname settings: hostname-strict is false, the hostname is derived from incoming requests'}`, `2026-12-14 17:20:22,113 INFO  [io.quarkus] (main) Keycloak 26.0.7 on JVM (powered by Quarkus 3.15.1) started in 10.712s. Listening on: http://0.0.0.0:8080. Management interface listening on http://0.0.0.0:9000.`];
+    kc.kcStarted = false;
+    if (!a.dev && !a.start) { kc.status = 'exited'; kc.exit = 2; kc.logs = L0.concat([`Unknown option: '${a.cmd}'`, 'Usage: kc.sh [OPTIONS] [COMMAND]']); }
+    else if (a.start && !a.hostOk && !a.strictOff) { kc.status = 'exited'; kc.exit = 1; kc.logs = L0.concat(['ERROR: hostname is not configured; either configure hostname, or set hostname-strict to false', 'For more details run the same command passing the \'--verbose\' option. Also you can use \'--help\' to see the details about the usage of the particular command.']); }
+    else if (S.keycloak.env.KC_DB === 'postgres' && !a.dbOk) { kc.status = 'exited'; kc.exit = 1; kc.logs = L0.concat(['2026-12-14 17:20:14,551 WARN  [io.agroal.pool] (agroal-11) Datasource \'<default>\': FATAL: password authentication failed for user "keycloak"', 'ERROR: Failed to obtain JDBC connection']); }
+    else if (S.keycloak.env.KC_DB === 'postgres' && !(a.waits && a.hcOk)) { kc.status = 'exited'; kc.exit = 1; kc.logs = L0.concat(['2026-12-14 17:20:12,021 WARN  [io.agroal.pool] (agroal-11) Datasource \'<default>\': Connection to postgres:5432 refused. Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections.', 'ERROR: Failed to obtain JDBC connection', '(postgres was started but not ready yet: depends_on without condition: service_healthy only waits for the container to start.)']); }
+    else {
+      kc.kcStarted = true;
+      kc.logs = L0.concat(a.dev ? ['2026-12-14 17:20:12,902 WARN  [org.keycloak.quarkus.runtime.configuration.mappers.DatabasePropertyMappers] (main) The dev-file database is not suitable for production. It does not support clustering, it is not encrypted and data is lost when the container is recreated.', '2026-12-14 17:20:22,114 WARN  [org.keycloak.quarkus.runtime.KeycloakMain] (main) Running the server in development mode. DO NOT use this configuration in production.'] : S.keycloak.env.KC_DB !== 'postgres' ? ['2026-12-14 17:20:12,902 WARN  [org.keycloak.quarkus.runtime.configuration.mappers.DatabasePropertyMappers] (main) The dev-file database is not suitable for production.'] : ['2026-12-14 17:20:15,331 INFO  [org.keycloak.connections.jpa.QuarkusJpaConnectionProviderFactory] (main) Database info: {databaseUrl=jdbc:postgresql://postgres:5432/keycloak, databaseProduct=PostgreSQL 16.6}'], ok, [`2026-12-14 17:20:22,201 INFO  [org.keycloak.services] (main) KC-SERVICES0077: Created temporary admin user with username ${a.adminUser || '(none)'}`]);
+      if (a.weakAdmin) kc.logs.push('(compose.yaml sets the bootstrap admin password in clear text.)');
+      if (a.published) kc.logs.push('(port 8080 is published on the host: the admin console is reachable directly, without TLS and without the proxy.)');
+    }
+    lines.push(` ${kc.status === 'running' ? '✔' : '✘'} Container sso-keycloak-1    ${kc.status === 'running' ? 'Started' : 'Error'}`);
+    const px = mk('proxy', S.proxy, { cmd: ['caddy', 'run'], logs: ['{"level":"info","msg":"using config from file","file":"/etc/caddy/Caddyfile"}', '{"level":"info","logger":"tls","msg":"certificate obtained successfully","identifier":"sso.contoso.com"}', '{"level":"info","msg":"serving initial configuration"}'] });
+    lines.push(' ✔ Container sso-proxy-1       Started');
+    // persistence: dev-file data lives in the container and dies with it
+    const persistent = !a.dev && S.keycloak.env.KC_DB === 'postgres';
+    if (!persistent) { if (st.kc.realms.length) st.flags.dataLost = true; st.kc = emptyKc(); }
+    else if (st.kcPersist !== 'postgres') st.kc = emptyKc();
+    st.kcPersist = persistent ? 'postgres' : 'dev-file';
+    st.analysis = a; st.flags.up = (st.flags.up || 0) + 1;
+    const head = `[+] Running ${lines.length}/${lines.length}`; const warn = c.missing.map(k => `WARN[0000] The "${k}" variable is not set. Defaulting to a blank string.`);
+    if (kc.status !== 'running') throw CmdError(warn.concat([head], lines, ['', `keycloak exited with code ${kc.exit}: see docker compose logs keycloak`]).join('\n'));
+    return warn.concat([head], lines).join('\n');
+  }
+  const emptyKc = () => ({ realms: [], client: null, roles: [], assigned: [], mapper: false });
+  const kcUp = st => { const k = st.dk.containers.find(c => c.service === 'keycloak'); return k && k.status === 'running' && k.kcStarted; };
+
+  function composeCmd(st, sub, toks) {
+    const proj = st.dk.containers.filter(c => c.project); const strip = toks.filter(t => !t.startsWith('-'));
+    if (st.cwd !== DIR && !toks.includes('-f')) throw CmdError('no configuration file provided: not found\n(Run docker compose from /srv/sso, where compose.yaml is.)');
+    switch (sub) {
+      case 'up': if (!toks.includes('-d') && !toks.includes('--detach')) return { text: '(Attached mode isn\'t simulated: use docker compose up -d, then docker compose logs.)', cls: 'muted' }; return up(st);
+      case 'ps': return CS.table(['NAME', 'IMAGE', 'SERVICE', 'STATUS', 'PORTS'], proj.filter(c => toks.includes('-a') || c.status === 'running').map(c => [c.name, c.image, c.service, CS.statusText(c), CS.portsText(c)]));
+      case 'logs': { const list = proj.filter(c => !strip.length || strip.includes(c.service)); if (strip.length && !list.length) throw CmdError(`no such service: ${strip[0]}`); if (!strip.length || strip.includes('keycloak')) st.flags.kcLogs = true; return list.map(c => (c.logs || []).map(l => `${(c.service + '-1').padEnd(11)}| ${l}`).join('\n')).join('\n') || null; }
+      case 'down': { const v = toks.includes('-v'); st.dk.containers = st.dk.containers.filter(c => !c.project); if (v) { st.dk.volumes = st.dk.volumes.filter(x => x.name !== 'sso_pgdata'); st.kc = emptyKc(); st.kcPersist = null; } return `[+] Running ${proj.length}/${proj.length}\n` + proj.map(c => ` ✔ Container ${c.name.padEnd(18)} Removed`).join('\n') + (v ? '\n ✔ Volume sso_pgdata          Removed' : ''); }
+      case 'config': { const c = load(st); if (c.err) throw CmdError(c.err); return c.missing.map(k => `WARN[0000] The "${k}" variable is not set. Defaulting to a blank string.`).concat(['name: sso', c.text.trim()]).join('\n'); }
+      case 'restart': return up(st);
+      case 'version': return 'Docker Compose version v2.29.7';
+    }
+    throw CmdError(`unknown docker command: "compose ${sub}"\nAvailable here: up -d, ps [-a], logs [SERVICE], down [-v], config, restart, version`);
+  }
+
+  // ------------------------------------------------------------------ state
+  function createState(v) {
+    const V = VARIANTS[v]; const fs = L.baseFs('ruben');
+    fs['/etc/hostname'] = L.f('sso01\n'); fs[DIR] = L.d('ruben', 'ruben');
+    fs[FILE] = L.f(composeText(V, false), 'ruben', 'ruben');
+    fs[DIR + '/.env'] = L.f(`# secrets for the sso stack (not in git)\nKC_DB_PASSWORD=${DBPW}\nKC_BOOTSTRAP_ADMIN_PASSWORD=${ADMPW}\n`, 'ruben', 'ruben', 0o600);
+    fs[DIR + '/Caddyfile'] = L.f('sso.contoso.com {\n    # TLS from the internal ACME CA; forwards X-Forwarded-For/Proto/Host\n    reverse_proxy keycloak:8080\n}\n', 'ruben', 'ruben');
+    fs[DIR + '/NOTES.md'] = L.f({ proxy: '# notes (handover)\n\n- It started complaining about the hostname, so I set KC_HOSTNAME_STRICT=false and it came up.\n- Pulse says the issuer doesn\'t match? Didn\'t have time to look.\n', admin: '# notes (handover)\n\n- Admin login is admin/admin for now, on http://sso01:8080/admin (easier than going through Caddy).\n- .env has a proper bootstrap password, I didn\'t wire it in yet.\n', devmode: '# notes (handover)\n\n- Running start-dev to keep it simple. The postgres service is there for later.\n- Realm contoso and client pulse were set up on Friday... but after the host was patched and rebooted on Sunday, they were gone?\n' }[V.fault], 'ruben', 'ruben');
+    const users = L.baseUsers('ruben'); users.ruben.groups.push('docker');
+    const st = { v, V, fs, cwd: DIR, users, services: { docker: { installed: true, active: true, enabled: true }, ssh: { installed: true, active: true, enabled: true } }, units: {}, packages: ['docker-ce', 'curl'], ufw: { enabled: false, defaultIn: 'deny', rules: [] }, flags: {}, hostPorts: [], kc: emptyKc(), kcPersist: null };
+    st.dk = CS.dockerState(['postgres:16-alpine', 'quay.io/keycloak/keycloak:26.0', 'caddy:2.8-alpine'].map((r, i) => CS.image(r, [276, 471, 49][i])));
+    try { up(st); } catch (e) { }
+    st.dk.containers.forEach(c => { c.createdAgo = '2 days ago'; if (c.status === 'running') c.upFor = '2 days'; });
+    if (V.fault === 'proxy') { st.kc = { realms: ['contoso'], client: { id: 'pulse', auth: 'on', redirect: REDIRECT }, roles: ['pulse-editor'], assigned: ['ana'], mapper: true }; st.kcPersist = 'postgres'; }
+    st.flags = {};
+    return st;
+  }
+
+  // ------------------------------------------------------------------ http
+  function issuer(st) { const a = st.analysis; if (!a) return null; return a.hostOk && a.proxyOk ? `${HOSTN}/realms/contoso` : a.hostOk ? `${HOSTN}/realms/contoso` : 'http://sso.contoso.com/realms/contoso'; }
+  function curl(st, toks) {
+    const url = toks.find(x => !x.startsWith('-')) || ''; const head = toks.includes('-i') || toks.includes('-I');
+    const m = url.match(/^(https?):\/\/([^/:]+)(?::(\d+))?(\/\S*)?$/); if (!m) return { text: 'curl: (3) URL rejected: Malformed input to a URL function', cls: 'err' };
+    const [, scheme, host, port0, path = '/'] = m; const port = +(port0 || (scheme === 'https' ? 443 : 80));
+    if (port === 8080 && ['localhost', '127.0.0.1', 'sso01', '10.0.0.30'].includes(host)) { const k = st.dk.containers.find(c => c.service === 'keycloak'); if (!k || !k.ports.some(p => p.host === 8080) || k.status !== 'running') return { text: `curl: (7) Failed to connect to ${host} port 8080 after 0 ms: Couldn't connect to server`, cls: 'err' }; st.flags.direct8080 = true; return (head ? 'HTTP/1.1 302 Found\nLocation: http://' + host + ':8080/admin/\n\n' : '') + '<!-- Keycloak admin console, reachable without TLS -->'; }
+    if (host !== 'sso.contoso.com') return { text: `curl: (6) Could not resolve host: ${host}`, cls: 'err' };
+    if (scheme === 'http') return (head ? 'HTTP/1.1 308 Permanent Redirect\nLocation: https://sso.contoso.com' + path + '\nServer: Caddy\n\n' : '');
+    if (!kcUp(st)) return (head ? 'HTTP/2 502\nserver: Caddy\n\n' : '') + '';
+    if (/^\/realms\/(\w+)\/\.well-known\/openid-configuration/.test(path)) {
+      const r = path.split('/')[2]; if (!st.kc.realms.includes(r)) return (head ? 'HTTP/2 404\ncontent-type: application/json\n\n' : '') + '{"error":"Realm does not exist"}';
+      const iss = issuer(st).replace('/contoso', '/' + r); st.flags.discovery = true;
+      return (head ? 'HTTP/2 200\ncontent-type: application/json\nserver: Caddy\n\n' : '') + JSON.stringify({ issuer: iss, authorization_endpoint: iss + '/protocol/openid-connect/auth', token_endpoint: iss + '/protocol/openid-connect/token', jwks_uri: iss + '/protocol/openid-connect/certs' });
+    }
+    if (/^\/health/.test(path)) return '{"status": "UP"}';
+    return (head ? 'HTTP/2 200\nserver: Caddy\n\n' : '') + '<!doctype html><title>Keycloak</title>';
+  }
+  const dcfg = { home: HOME, compose: (st, sub, toks) => composeCmd(st, sub, toks || []), hostPorts: st => st.hostPorts, build: () => ({ ok: false, log: ['(Nothing to build here.)'] }), run: () => {}, onLogs: (st, c) => { if (c.service === 'keycloak') st.flags.kcLogs = true; }, exec: () => undefined };
+  const cfg = { user: 'ruben', home: HOME, host: 'sso01', ip: '10.0.0.30', adminIp: '10.0.0.2', curl: (st, toks) => curl(st, toks), listeners: st => [{ addr: '0.0.0.0', port: 22, proc: 'sshd' }].concat(st.dk.containers.filter(c => c.status === 'running').flatMap(c => (c.ports || []).map(p => ({ addr: '0.0.0.0', port: p.host, proc: 'docker-proxy' })))), extra: lab => CS.docker(lab, dcfg) };
+
+  // ------------------------------------------------------------------ checks
+  function stackOk(st) {
+    const c = load(st); if (c.err) return 'compose.yaml doesn\'t parse (docker compose config).'; const a = analyse(c);
+    const order = { proxy: ['host', 'dev', 'db', 'admin'], admin: ['admin', 'host', 'dev', 'db'], devmode: ['dev', 'db', 'host', 'admin'] }[st.V.fault];
+    const msgs = { dev: a.dev ? 'Keycloak still runs start-dev (development mode).' : !a.start ? 'The keycloak command should be start.' : null,
+      db: !a.dbOk ? 'Keycloak doesn\'t use the postgres service (KC_DB, KC_DB_URL, user and password).' : !a.hcOk || !a.waits ? 'postgres needs a pg_isready healthcheck and keycloak must wait for service_healthy.' : null,
+      host: a.strictOff ? 'KC_HOSTNAME_STRICT=false makes Keycloak trust whatever Host header arrives. Set the real hostname instead.' : !a.hostOk ? `KC_HOSTNAME must be ${HOSTN}.` : !a.proxyOk ? 'Keycloak sits behind Caddy: set KC_PROXY_HEADERS=xforwarded so it sees https.' : null,
+      admin: a.weakAdmin ? 'The bootstrap admin password is in clear text (or weak) in compose.yaml: take it from .env.' : a.published ? 'Keycloak publishes 8080 on the host: the admin console is reachable without TLS. Only Caddy should be published.' : null };
+    for (const k of order) if (msgs[k]) return msgs[k];
+    if (!kcUp(st) || JSON.stringify(st.analysis) !== JSON.stringify(a)) return 'Apply the changes: docker compose up -d, then check that keycloak is running.';
+    return true;
+  }
+  function realmOk(st) {
+    const k = st.kc; if (!k.realms.includes('contoso')) return 'Create the realm contoso.';
+    if (!k.client || k.client.id !== 'pulse') return 'Create the client pulse.';
+    if (k.client.auth !== 'on') return 'Pulse is a server-side app: make pulse a confidential client (client authentication on).';
+    if (k.client.redirect.includes('*')) return 'Wildcard redirect URIs let any page on the domain receive codes. Use the exact URI.';
+    if (k.client.redirect !== REDIRECT) return `Valid redirect URI should be exactly ${REDIRECT}.`;
+    if (!k.roles.includes('pulse-editor')) return 'Create the realm role pulse-editor.';
+    if (!k.assigned.includes('ana')) return 'Assign pulse-editor to ana.lopez.';
+    if (!k.mapper) return 'Add the realm roles to the ID token (mapper).';
+    return true;
+  }
+  function login(st) {
+    if (!kcUp(st)) return { ok: false, msg: '<b>Pulse</b> · 502 Bad Gateway from sso.contoso.com (Keycloak isn\'t running).' };
+    if (!st.kc.realms.includes('contoso')) return { ok: false, msg: '<b>Keycloak</b> · We are sorry… Realm does not exist.' };
+    const iss = issuer(st); if (iss !== `${HOSTN}/realms/contoso`) return { ok: false, msg: `<b>Pulse</b> · OIDC discovery failed: issuer mismatch. Expected <code>${HOSTN}/realms/contoso</code>, got <code>${esc(iss)}</code> (Keycloak thinks it is served over plain http).` };
+    const c = st.kc.client; if (!c || c.id !== 'pulse') return { ok: false, msg: '<b>Keycloak</b> · We are sorry… Client not found.' };
+    if (!(c.redirect === REDIRECT || (c.redirect.includes('*') && REDIRECT.startsWith(c.redirect.replace(/\*.*$/, ''))))) return { ok: false, msg: '<b>Keycloak</b> · We are sorry… Invalid parameter: redirect_uri' };
+    if (c.auth !== 'on') return { ok: false, msg: '<b>Pulse</b> · Token request failed: unauthorized_client (Pulse sends a client secret, but the client is public; Keycloak only issues secrets to confidential clients).' };
+    const roles = st.kc.assigned.includes('ana') && st.kc.roles.includes('pulse-editor') && st.kc.mapper ? ['pulse-editor'] : [];
+    const tok = `{ "iss": "${HOSTN}/realms/contoso", "aud": "pulse", "preferred_username": "ana.lopez", "realm_access": { "roles": ${JSON.stringify(roles)} } }`;
+    if (!roles.length) return { ok: false, msg: `<b>Pulse</b> · Signed in as ana.lopez, but <b>403</b>: you need the pulse-editor role.<pre style="margin:6px 0 0;font-size:12px">${esc(tok)}</pre>` };
+    return { ok: true, msg: `<b>Pulse</b> · Welcome, ana.lopez (editor).<pre style="margin:6px 0 0;font-size:12px">${esc(tok)}</pre>` };
+  }
+  const penalties = st => [st.flags.wildcard && 'a wildcard redirect URI', st.flags.direct8080 && 'using the admin console over the published port 8080'].filter(Boolean);
+  const loginKey = st => JSON.stringify([st.kc, st.analysis]);
+
+  function render(st) {
+    $('#dk-panel').innerHTML = CS.dockerPanel(st);
+    const upNow = kcUp(st);
+    $('#kc-state').innerHTML = upNow ? `<span class="ok-t">●</span> Keycloak is running (${st.kcPersist === 'postgres' ? 'database: postgres' : '<span class="bad-t">database: dev-file, inside the container</span>'}).` : '<span class="bad-t">●</span> Keycloak is not running: fix and apply the Compose stack first.';
+    $('#kc-body').className = upNow ? '' : 'kc-off';
+    $('#kc-realms').textContent = st.kc.realms.length ? 'Realms: master, ' + st.kc.realms.join(', ') : 'Realms: master';
+    $('#kc-result').innerHTML = st.loginRes ? `<div class="kc-res ${st.loginRes.ok ? 'ok' : 'bad'}">${st.loginRes.msg}</div>` : '';
+  }
+  function fillConsole(st) { const c = st.kc.client; $('#kc-auth').value = c ? c.auth : 'off'; $('#kc-redirect').value = c ? c.redirect : ''; $('#kc-mapper').checked = st.kc.mapper; $('#kc-msg').textContent = ''; }
+
+  let lab;
+  lab = Lab({
+    id: 'keycloak-docker-lab', dialect: 'bash', variants: 3, termTitle: 'ssh ruben@sso01 — /srv/sso',
+    prompt: st => `ruben@sso01:${st.cwd === HOME ? '~' : st.cwd.replace(HOME, '~')}$ `,
+    banner: 'Ubuntu 24.04.1 LTS · Docker 27.3.1 · Docker Compose v2.29.7\n\nType "help" for the commands. Start with: cat NOTES.md && docker compose ps -a\n',
+    createState, commands: lab => L.commands(lab, cfg), render,
+    onReset: st => { document.getElementById('ed-panel').hidden = true; fillConsole(st); st.loginRes = null; $('#wo-title').textContent = 'CHG-6120 · SSO for Pulse'; $('#wo-text').innerHTML = { proxy: '"Keycloak is up and Pulse is configured, but Pulse login fails with an issuer error. Make it production-ready and get editors in." (platform lead)', admin: '"The SSO stack works, but the security review flagged it before go-live. Fix the findings, then finish the Pulse setup." (platform lead)', devmode: '"Our Keycloak lost its configuration after Sunday\'s patching reboot. Make sure that can\'t happen again, then redo the Pulse setup." (platform lead)' }[st.V.fault]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Look at the stack: container status and the Keycloak logs.', check: st => st.flags.kcLogs || 'Read docker compose logs keycloak (from /srv/sso).',
+        hints: ['Start with NOTES.md, then <code>docker compose ps -a</code>.', 'Keycloak prints warnings about dev mode, the database, the hostname and the admin user at startup.', '<code>cat NOTES.md</code>, <code>docker compose ps -a</code>, <code>docker compose logs keycloak</code>'] },
+      { text: 'Make the Compose stack production-ready: <code>start</code> on Postgres (with a healthcheck), the real hostname behind the proxy, the admin bootstrap from <code>.env</code>, and only the proxy published.', check: st => stackOk(st),
+        hints: [st => ({ proxy: 'KC_HOSTNAME_STRICT=false made the startup error go away, but now Keycloak builds its URLs from the request: http, because TLS ends at Caddy.', admin: 'Two findings: admin/admin in the file, and port 8080 published on the host (the console without TLS).', devmode: 'start-dev uses a database file inside the container: recreating the container deletes it. The postgres service is there but unused.' })[st.V.fault], 'Compare with the Keycloak production guide: <code>command: start</code>, <code>KC_DB=postgres</code> + URL/user/password, <code>KC_HOSTNAME=https://sso.contoso.com</code>, <code>KC_PROXY_HEADERS=xforwarded</code>, bootstrap admin from <code>${KC_BOOTSTRAP_ADMIN_PASSWORD}</code>, no <code>ports:</code> on keycloak, and postgres healthy before keycloak starts.', st => ({ proxy: 'In compose.yaml replace <code>KC_HOSTNAME_STRICT: "false"</code> with <code>KC_HOSTNAME: https://sso.contoso.com</code> and <code>KC_PROXY_HEADERS: xforwarded</code>, then <code>docker compose up -d</code>.', admin: 'Set <code>KC_BOOTSTRAP_ADMIN_USERNAME: tmp-admin</code> and <code>KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD}</code>, delete the <code>ports:</code> block of keycloak, then <code>docker compose up -d</code>.', devmode: '<code>command: start</code>; add KC_DB, KC_DB_URL (<code>jdbc:postgresql://postgres:5432/keycloak</code>), KC_DB_USERNAME and KC_DB_PASSWORD (<code>${KC_DB_PASSWORD}</code>); a pg_isready healthcheck on postgres; <code>depends_on: postgres: condition: service_healthy</code>; then <code>docker compose up -d</code>.' })[st.V.fault]] },
+      { text: 'Configure Pulse in Keycloak: realm <code>contoso</code>, confidential client <code>pulse</code> with the exact redirect URI, realm role <code>pulse-editor</code> for ana.lopez, roles in the ID token.', check: st => { const s = stackOk(st); if (s !== true) return 'Fix the stack first (configuration stored in a dev database is lost on the next recreate).'; return realmOk(st); },
+        hints: ['Use the admin console under the terminal. It works only while Keycloak is running.', 'The integration sheet on the right has every value.', `Create realm contoso → client pulse, Client authentication On, redirect <code>${REDIRECT}</code>, tick the mapper, Save → create role pulse-editor → assign to ana.lopez.`] },
+      { text: 'Pulse login works and the token carries <code>pulse-editor</code>.', check: st => { if (realmOk(st) !== true || stackOk(st) !== true) return 'Finish the stack and the realm first.'; return (st.loginRes && st.loginRes.ok && st.loginKey === loginKey(st)) || 'Test the login with the final configuration.'; },
+        hints: ['Use the test button at the bottom of the console.', 'If it fails, the message says which part: issuer, redirect URI, client type or roles.', 'Click "Open Pulse and sign in as ana.lopez".'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ cmd: 'cat NOTES.md' }, { cmd: 'docker compose ps -a' }, { cmd: 'docker compose logs keycloak', note: { proxy: 'Keycloak runs with hostname-strict=false: it takes the hostname and scheme from each request, and behind Caddy that is plain http.', admin: 'Temporary admin "admin" with password admin, and the console published directly on :8080.', devmode: 'Development mode on the dev-file database: data lives inside the container and was lost when the host rebooted and the container was recreated.' }[V.fault] }];
+      if (V.fault === 'proxy') s.push({ cmd: 'curl -s https://sso.contoso.com/realms/contoso/.well-known/openid-configuration', note: 'The issuer says http://, which Pulse rejects.' });
+      s.push({ cmd: 'nano compose.yaml', note: { proxy: 'Real hostname and proxy headers instead of turning off the hostname check.', admin: 'Bootstrap admin from .env, and no published port on keycloak: only Caddy is exposed.', devmode: 'Production start on the postgres service, with a healthcheck and depends_on service_healthy.' }[V.fault] }, { run: api => api.fill('#ed-text', composeText(V, true), { instant: true }) }, { run: api => api.click('#ed-save') });
+      s.push({ cmd: 'docker compose up -d' }, { cmd: 'docker compose logs keycloak', note: 'Started on PostgreSQL, hostname https://sso.contoso.com.' });
+      s.push({ cmd: 'curl -s https://sso.contoso.com/realms/master/.well-known/openid-configuration', note: 'The issuer is now https.' });
+      if (V.fault !== 'proxy') s.push({ note: 'Configure the realm in the console.', run: api => api.fill('#kc-realm', 'contoso') }, { run: api => api.click('#kc-realm-create') });
+      s.push({ note: 'Confidential client with the exact redirect URI and roles in the ID token.', run: api => api.fill('#kc-cid', 'pulse') }, { run: api => api.fill('#kc-auth', 'on') }, { run: api => api.fill('#kc-redirect', REDIRECT, { instant: true }) }, { run: api => api.check('#kc-mapper', true) }, { run: api => api.click('#kc-client-save') });
+      if (V.fault !== 'proxy') s.push({ run: api => api.fill('#kc-role', 'pulse-editor') }, { run: api => api.click('#kc-role-create') }, { run: api => api.fill('#kc-user', 'ana') }, { run: api => api.click('#kc-assign') });
+      s.push({ note: 'Test the login.', run: api => api.click('#kc-test') });
+      return s;
+    },
+    debrief: [
+      { title: 'start-dev is for laptops', text: 'Development mode uses the dev-file database inside the container and relaxed defaults. Recreating the container (an image update, a reboot with a recreate) deletes the realm. Production is <code>start</code> on an external database.' },
+      { title: 'Hostname and proxy headers', text: 'Behind a TLS proxy, Keycloak must know its public URL (<code>KC_HOSTNAME</code>) and trust the proxy\'s headers (<code>KC_PROXY_HEADERS</code>). Turning off the hostname check makes it build URLs from whatever request arrives.' },
+      { title: 'Bootstrap admin is temporary', text: 'The bootstrap admin comes from a secret, and you replace it with named admin accounts (with MFA) right after the first start. admin/admin in a compose file ends up in Git.' },
+      { title: 'Publish only the edge', text: 'Only the reverse proxy needs a host port. A published 8080 serves the admin console without TLS and around every control on the proxy.' },
+      { title: 'Ready before connecting', text: 'A pg_isready healthcheck plus <code>condition: service_healthy</code> stops Keycloak from racing the database at boot.' },
+      { title: 'Client basics', text: 'Server-side apps are confidential clients with exact redirect URIs; authorization data (realm roles) reaches the app only if a mapper puts it in the token.' }
+    ]
+  });
+  L.attachEditor(lab);
+
+  // ------------------------------------------------------------------ console wiring
+  const S = () => lab.state; const msg = h => { $('#kc-msg').innerHTML = h; };
+  const upd = fn => () => { const st = S(); if (!kcUp(st)) { msg('<span class="bad-t">Keycloak isn\'t running.</span>'); lab.refresh(); return; } fn(st); lab.refresh(); };
+  $('#kc-realm-create').addEventListener('click', upd(st => { const r = $('#kc-realm').value.trim(); if (!r) return; if (st.kc.realms.includes(r)) { msg('Realm already exists.'); return; } st.kc.realms.push(r); msg(`<span class="ok-t">Realm ${esc(r)} created.</span>`); }));
+  $('#kc-client-save').addEventListener('click', upd(st => { if (!st.kc.realms.includes('contoso')) { msg('<span class="bad-t">Create the realm contoso first.</span>'); return; } const red = $('#kc-redirect').value.trim(); st.kc.client = { id: $('#kc-cid').value.trim(), auth: $('#kc-auth').value, redirect: red }; st.kc.mapper = $('#kc-mapper').checked; if (red.includes('*')) st.flags.wildcard = true; msg(`<span class="ok-t">Client saved.${st.kc.client.auth === 'on' ? ' Credentials tab: client secret generated (store it in Pulse\'s vault).' : ''}</span>`); }));
+  $('#kc-role-create').addEventListener('click', upd(st => { if (!st.kc.realms.includes('contoso')) { msg('<span class="bad-t">Create the realm contoso first.</span>'); return; } const r = $('#kc-role').value.trim(); if (r && !st.kc.roles.includes(r)) st.kc.roles.push(r); msg(`<span class="ok-t">Role ${esc(r)} created.</span>`); }));
+  $('#kc-assign').addEventListener('click', upd(st => { if (!st.kc.roles.includes('pulse-editor')) { msg('<span class="bad-t">Create the role first.</span>'); return; } const u = $('#kc-user').value; if (!st.kc.assigned.includes(u)) st.kc.assigned.push(u); msg('<span class="ok-t">Role assigned.</span>'); }));
+  $('#kc-test').addEventListener('click', () => { const st = S(); st.loginRes = login(st); st.loginKey = loginKey(st); lab.refresh(); });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: 2 a.m. incident, root cause and post-mortem — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .rca-alert { border: 1px solid var(--danger); border-left-width: 4px; border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; background: var(--surface); font-size: 14px; }
+  .rca-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .rca-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .rca-chart svg { width: 100%; height: auto; display: block; }
+  .rca-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .rca-row select, .rca-row input[type=text], .rca-row .btn { width: auto; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .rca-row input[type=text] { flex: 1; min-width: 160px; }
+  .rca-logs { font-family: var(--mono); font-size: 12px; max-height: 300px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+  .rca-log { display: flex; gap: 8px; padding: 3px 8px; border-bottom: 1px solid var(--border); align-items: flex-start; }
+  .rca-log:last-child { border-bottom: 0; }
+  .rca-log .msg { flex: 1; word-break: break-word; }
+  .rca-log .lv-ERROR { color: var(--danger); font-weight: 600; } .rca-log .lv-WARN { color: var(--warn); font-weight: 600; }
+  .rca-pin { font-size: 11px; padding: 1px 7px; border: 1px solid var(--border-strong); border-radius: 10px; background: transparent; color: var(--text); cursor: pointer; white-space: nowrap; }
+  .rca-pin.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .rca-tl { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+  .rca-tl li { display: flex; gap: 10px; padding: 4px 0; border-bottom: 1px dashed var(--border); }
+  .rca-tl .tm { font-family: var(--mono); min-width: 104px; color: var(--muted); }
+  .rca-form label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+  .rca-form select, .rca-form textarea { width: 100%; font: inherit; font-size: 13px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+  .rca-form .chk { display: flex; gap: 8px; font-weight: 400; margin: 4px 0; align-items: flex-start; }
+  .rca-pins { font-size: 12px; } .rca-pins div { padding: 4px 0; border-bottom: 1px solid var(--border); }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 23</div>
+    <h1>Lab: 2 a.m. incident, root cause and post-mortem</h1>
+    <p>Checkout latency paged the on-call at 02:07 UTC. Service is back now, but nobody knows why it broke. Use the metrics, the change timeline and the logs to find the real cause (not just the loudest symptom), then write the post-mortem.</p>
+    <div class="lab-meta"><span class="pill">Intermediate</span><span class="pill">~12 min</span><span class="pill">Observability · RCA · post-mortem</span><span class="pill">3 randomized incidents</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> correlating metrics, changes and logs; telling impact start from alert time; separating cause from symptom and red herrings (the backup, the deploy, the traffic spike); and writing a blameless post-mortem with corrective actions that really prevent a repeat.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="rca-alert"><b>🔔 FIRING · CheckoutLatencyHigh</b> · checkout-api p95 &gt; 2 s for 5 minutes · fired <b>02:07 UTC</b> · resolved 02:41 UTC after on-call mitigation</div>
+
+        <div class="rca-card">
+          <h3>Metrics · checkout-api · 01:30–02:30 UTC</h3>
+          <div class="rca-chart" id="ch-latency"></div>
+          <div class="rca-chart" id="ch-errors"></div>
+          <div class="rca-row" style="margin-top:10px">
+            <span style="font-size:13px">Add a metric:</span>
+            <select id="metric-sel"></select>
+            <button class="btn" id="pin-metric" type="button">📌 Pin as evidence</button>
+          </div>
+          <div class="rca-chart" id="ch-extra"></div>
+          <p class="muted" style="font-size:12px;margin:4px 0 0">Red dashed line: alert fired. Grey ticks: changes from the timeline.</p>
+        </div>
+
+        <div class="rca-card">
+          <h3>Change and event timeline</h3>
+          <ul class="rca-tl" id="timeline"></ul>
+        </div>
+
+        <div class="rca-card">
+          <h3>Log explorer</h3>
+          <div class="rca-row">
+            <input type="text" id="log-q" placeholder="Search text (e.g. error, timeout, pool, tls, space)" aria-label="Search logs" />
+            <select id="log-svc" aria-label="Service"></select>
+            <select id="log-lvl" aria-label="Level"><option value="all">All levels</option><option value="warn">WARN and above</option><option value="error">ERROR only</option></select>
+          </div>
+          <div class="rca-logs" id="log-results"></div>
+          <div class="muted" style="font-size:12px;margin-top:4px" id="log-count"></div>
+        </div>
+
+        <div class="rca-card rca-form">
+          <h3>Post-mortem · INC-23070</h3>
+          <label for="pm-start">Customer impact started at (UTC)</label>
+          <select id="pm-start"></select>
+          <label for="pm-cause">Root cause</label>
+          <select id="pm-cause"></select>
+          <label for="pm-change">Change behind it</label>
+          <select id="pm-change"></select>
+          <label for="pm-mitig">What restored service</label>
+          <select id="pm-mitig"></select>
+          <label>Corrective actions (prevent a repeat)</label>
+          <div id="pm-actions"></div>
+          <label for="pm-summary">Summary (blameless: what happened, impact, cause, fix)</label>
+          <textarea id="pm-summary" rows="5"></textarea>
+          <div class="muted" style="font-size:12px" id="pm-len"></div>
+          <div class="rca-row" style="margin-top:10px"><button class="btn primary" id="pm-publish" type="button">Publish post-mortem</button><span id="pm-msg" style="font-size:13px"></span></div>
+        </div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel">
+          <h3>Ticket INC-23070</h3>
+          <p style="font-size:14px" id="wo-text"></p>
+        </div>
+        <div class="panel">
+          <h3>Objectives</h3>
+          <ol id="lab-objectives" class="obj-list"></ol>
+        </div>
+        <div class="panel">
+          <h3>Pinned evidence</h3>
+          <div class="rca-pins" id="pins"></div>
+        </div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 23 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script>
+(function () {
+  const esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const N = 61; // minutes 01:30 .. 02:30
+  const tl = t => { const m = 90 + t; return `0${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`; };
+  const noise = (t, s) => { const x = Math.sin(t * 12.9898 + s * 78.233) * 43758.5453; return x - Math.floor(x); };
+
+  // ------------------------------------------------------------------ incidents
+  const V = [
+    { key: 'pool', S: 34, cause: 'pool', change: 'deploy-2140', mitig: 'rollback', metric: 'pool',
+      events: [['23:10', 'Nov 23', 'On-call rotation handover', 'other'], ['01:40', '', 'CDN cache purge /static/* (routine)', 'cdn'], ['01:52', '', 'Deploy checkout-api 2.14.0 ("award loyalty points at checkout")', 'deploy-2140'], ['02:00', '', 'Nightly DB backup (pg_dump orders-prod) starts', 'backup'], ['02:07', '', 'Alert CheckoutLatencyHigh fires', null], ['02:41', '', 'On-call rolls checkout-api back to 2.13.2; latency recovers', null]],
+      logs: [
+        ['01:40:12', 'cdn', 'INFO', 'cache purge /static/* completed (12,403 objects)'],
+        ['01:50:31', 'checkout-api', 'INFO', 'POST /api/checkout 200 176ms'],
+        ['01:52:08', 'deploy-bot', 'INFO', 'checkout-api 2.14.0 rolled out to 6/6 pods'],
+        ['01:55:02', 'checkout-api', 'INFO', 'POST /api/checkout 200 191ms'],
+        ['01:58:40', 'checkout-api', 'WARN', 'HikariPool-1 - Connection leak detection triggered for org.postgresql.jdbc.PgConnection@5b1f2a on thread http-nio-8080-exec-14, stack trace follows: at com.contoso.loyalty.LoyaltyClient.awardPoints(LoyaltyClient.java:88)', true],
+        ['02:00:01', 'db-backup', 'INFO', 'pg_dump orders-prod started (nightly, --jobs=2)'],
+        ['02:00:05', 'orders-db', 'INFO', 'checkpoint starting: time'],
+        ['02:02:17', 'checkout-api', 'WARN', 'HikariPool-1 - Pool stats (total=20, active=19, idle=1, waiting=4)'],
+        ['02:04:31', 'checkout-api', 'ERROR', 'HikariPool-1 - Connection is not available, request timed out after 30000ms (total=20, active=20, idle=0, waiting=143)', true],
+        ['02:04:31', 'checkout-api', 'ERROR', 'POST /api/checkout 500 30012ms: CannotGetJdbcConnectionException'],
+        ['02:05:10', 'orders-db', 'INFO', 'connections: 26 of 200 in use'],
+        ['02:06:10', 'nginx', 'WARN', 'upstream timed out (110: Connection timed out) while reading response header from upstream "checkout-api"'],
+        ['02:07:00', 'alertmanager', 'WARN', 'FIRING CheckoutLatencyHigh (p95 > 2s for 5m)'],
+        ['02:11:44', 'db-backup', 'INFO', 'pg_dump finished in 11m43s'],
+        ['02:12:03', 'checkout-api', 'ERROR', 'HikariPool-1 - Connection is not available, request timed out after 30000ms (total=20, active=20, idle=0, waiting=188)', true],
+        ['02:15:40', 'checkout-api', 'INFO', 'GET /healthz 200 2ms']
+      ] },
+    { key: 'cert', S: 30, cause: 'cert', change: 'none', mitig: 'cert', metric: 'tls',
+      events: [['Nov 17', '', 'cert-agent: payments client certificate expires in 7 days (warning email to ops-shared@)', 'other'], ['01:45', '', 'Deploy web-frontend 5.3.1 (new footer, analytics tag)', 'deploy-531'], ['01:58', '', 'CDN edge TLS policy updated (min TLS 1.2, cipher suite 2026-10)', 'cdn'], ['02:07', '', 'Alert CheckoutLatencyHigh fires', null], ['02:41', '', 'On-call deploys a renewed client certificate; payments recover', null]],
+      logs: [
+        ['01:00:00', 'cert-agent', 'WARN', 'client certificate /etc/payments/client.pem (CN=checkout.contoso.com) expires in 1h (notAfter=2026-11-24T02:00:00Z)', true],
+        ['01:45:12', 'deploy-bot', 'INFO', 'web-frontend 5.3.1 rolled out to 4/4 pods'],
+        ['01:50:31', 'checkout-api', 'INFO', 'POST /api/checkout 200 188ms'],
+        ['01:58:00', 'cdn', 'INFO', 'edge TLS policy updated: min TLS 1.2, cipher suite 2026-10'],
+        ['01:59:44', 'checkout-api', 'INFO', 'payments: charge ch_8812 authorized in 241ms'],
+        ['02:00:02', 'checkout-api', 'ERROR', 'payments: Post "https://api.payprovider.example/v2/charges": remote error: tls: expired certificate', true],
+        ['02:00:03', 'checkout-api', 'WARN', 'payments: retry 1/3 in 1s'],
+        ['02:00:05', 'checkout-api', 'WARN', 'payments: retry 2/3 in 2s'],
+        ['02:00:09', 'checkout-api', 'ERROR', 'POST /api/checkout 502 7034ms: payment provider unavailable'],
+        ['02:01:30', 'web-frontend', 'INFO', 'GET / 200 41ms'],
+        ['02:03:12', 'nginx', 'WARN', 'upstream "checkout-api" responded 502 to POST /api/checkout'],
+        ['02:07:00', 'alertmanager', 'WARN', 'FIRING CheckoutLatencyHigh (p95 > 2s for 5m)'],
+        ['02:09:51', 'checkout-api', 'ERROR', 'payments: Post "https://api.payprovider.example/v2/charges": remote error: tls: expired certificate', true],
+        ['02:12:00', 'checkout-api', 'INFO', 'GET /healthz 200 2ms']
+      ] },
+    { key: 'disk', S: 33, cause: 'disk', change: 'chg-8812', mitig: 'freedisk', metric: 'disk',
+      events: [['Nov 20', '10:12', 'CHG-8812: move checkout logs to /var/log/checkout (new logrotate rule)', 'chg-8812'], ['Nov 23', '23:10', 'On-call sets LOG_LEVEL=DEBUG on checkout-api for INC-8901', 'debug'], ['01:55', '', 'Deploy search-api 3.2.0', 'deploy-320'], ['02:00', '', 'Black Friday email to 1.2M subscribers (traffic +40%)', 'traffic'], ['02:07', '', 'Alert CheckoutLatencyHigh fires', null], ['02:41', '', 'On-call compresses old logs, turns DEBUG off; latency recovers', null]],
+      logs: [
+        ['00:00:01', 'logrotate', 'ERROR', 'error: skipping "/var/log/checkout/*.log" because parent directory has insecure permissions (It\'s world writable or writable by group which is not "root") Set "su" directive in config file to tell logrotate which user/group should be used for rotation.', true],
+        ['00:00:01', 'logrotate', 'INFO', 'rotating pattern: /var/log/nginx/*.log  after 1 days (14 rotations)'],
+        ['01:50:31', 'checkout-api', 'DEBUG', 'pricing rules evaluated in 3ms (cart=7781a, rules=42)'],
+        ['01:52:10', 'node-exporter', 'WARN', 'checkout-2: filesystem /var 97.4% used'],
+        ['01:55:30', 'deploy-bot', 'INFO', 'search-api 3.2.0 rolled out to 3/3 pods'],
+        ['02:00:00', 'marketing', 'INFO', 'campaign BF-2026 email sent to 1,204,551 subscribers'],
+        ['02:01:14', 'checkout-api', 'DEBUG', 'session 91af loaded from /tmp/sess-91af (12 KB)'],
+        ['02:03:12', 'checkout-api', 'ERROR', 'failed to write /var/log/checkout/app.log: write /var/log/checkout/app.log: no space left on device', true],
+        ['02:03:14', 'checkout-api', 'ERROR', 'session store: open /tmp/sess-a3c0: no space left on device', true],
+        ['02:03:14', 'checkout-api', 'ERROR', 'POST /api/checkout 500 2611ms: could not persist session'],
+        ['02:04:00', 'search-api', 'INFO', 'GET /search?q=tv 200 38ms'],
+        ['02:07:00', 'alertmanager', 'WARN', 'FIRING CheckoutLatencyHigh (p95 > 2s for 5m)'],
+        ['02:10:42', 'checkout-api', 'ERROR', 'failed to write /var/log/checkout/app.log: write /var/log/checkout/app.log: no space left on device', true]
+      ] }
+  ];
+  const METRICS = {
+    rps: { label: 'Requests per second', unit: 'req/s', f: (k, t) => 850 + 40 * noise(t, 1) + (k === 'disk' && t >= 30 ? 340 : 0) },
+    pool: { label: 'DB connection pool in use (max 20)', unit: 'conns', max: 22, f: (k, t) => k === 'pool' ? (t < 22 ? 6 + 2 * noise(t, 2) : Math.min(20, 6 + (t - 22) * 14 / 12)) : 6 + 2 * noise(t, 2) },
+    dbcpu: { label: 'orders-db CPU', unit: '%', max: 100, f: (k, t) => 28 + 4 * noise(t, 3) + (k === 'pool' && t >= 30 && t <= 41 ? 27 : 0) },
+    disk: { label: 'Disk used, /var on checkout nodes', unit: '%', max: 100, f: (k, t) => k === 'disk' ? Math.min(100, 91 + t * 9 / 33) : 41 + 0.3 * noise(t, 4) },
+    tls: { label: 'Upstream TLS handshake errors (payments)', unit: '/min', f: (k, t) => k === 'cert' && t >= 30 ? 300 + 30 * noise(t, 5) : 0 },
+    mem: { label: 'checkout-api memory', unit: '%', max: 100, f: (k, t) => 61 + 3 * noise(t, 6) },
+    gc: { label: 'JVM GC pause p99', unit: 'ms', f: (k, t) => 18 + 6 * noise(t, 7) }
+  };
+  const latency = (k, S, t) => t < S ? 175 + 25 * noise(t, 8) + (k === 'pool' && t >= 30 ? (t - 29) * 60 : 0) : ({ pool: Math.min(4300, 1400 + (t - S) * 500), cert: 3100, disk: 2650 })[k] + 200 * noise(t, 9);
+  const errors = (k, S, t) => t < S + 1 ? 0.2 + 0.1 * noise(t, 10) : ({ pool: 12, cert: 18, disk: 25 })[k] + 2 * noise(t, 11);
+
+  const CAUSES = [['', '— choose —'], ['pool', 'Database connection pool exhausted'], ['cert', 'Expired TLS client certificate'], ['disk', 'Disk full on the app nodes'], ['oom', 'Memory leak / OOM kills'], ['dbcpu', 'Database CPU saturation'], ['traffic', 'Traffic spike beyond capacity'], ['cdn', 'CDN / edge misconfiguration'], ['network', 'Network partition between zones']];
+  const MITIG = [['', '— choose —'], ['rollback', 'Roll back checkout-api to the previous release'], ['cert', 'Issue and deploy a renewed payments client certificate'], ['freedisk', 'Free disk space (compress/remove old logs) and turn DEBUG off'], ['restartdb', 'Restart the database'], ['scaleout', 'Scale checkout-api out to 12 replicas'], ['block', 'Rate-limit the campaign traffic at the CDN']];
+  const ACTIONS = {
+    pool: [['Fix the leak in LoyaltyClient.awardPoints (try-with-resources) and add a regression test', true], ['Alert on DB pool saturation (in use ≥ 80% for 5 min)', true], ['Turn on Hikari leakDetectionThreshold in staging and run canary deploys with a pool check', true], ['Raise the pool from 20 to 200 connections permanently', false], ['Move the nightly DB backup to another time', false], ['Restart checkout-api every night', false]],
+    cert: [['Automate renewal of the payments client certificate (ACME / cert-manager)', true], ['Alert on certificate expiry 30 and 7 days before notAfter, routed to the owning team\'s pager', true], ['Keep an inventory of certificates with an owner for each', true], ['Disable TLS verification on the payments client', false], ['Roll back the web-frontend 5.3.1 deploy', false], ['Raise payment retries from 3 to 10', false]],
+    disk: [['Fix the logrotate rule from CHG-8812 (su directive / directory permissions) and test it with logrotate -d', true], ['Alert on /var usage ≥ 80% on app nodes', true], ['Ship logs to central logging, keep local retention small, and time-box DEBUG logging', true], ['Reboot the checkout nodes nightly', false], ['Turn off application logging', false], ['Roll back the search-api 3.2.0 deploy', false]]
+  };
+  const SUMMARY = {
+    pool: 'Between 02:04 and 02:41 UTC checkout requests timed out or failed (p95 up to 4 s, 12% errors). Release 2.14.0 (01:52) added LoyaltyClient.awardPoints, which did not return its DB connection, so the 20-connection pool drained and requests waited 30 s for a connection. The nightly backup at 02:00 was unrelated. Rolling back to 2.13.2 restored service.',
+    cert: 'From 02:00 to 02:41 UTC checkouts failed or were slow (p95 3 s, 18% errors). The mTLS client certificate used to call the payment provider expired at 02:00:00 UTC; the provider rejected the handshake and our retries added latency. No change triggered it: the expiry warnings went to a shared mailbox nobody watched. Deploying a renewed certificate restored payments.',
+    disk: 'From 02:03 to 02:41 UTC checkouts failed (25% errors, p95 2.6 s) because /var on the checkout nodes filled up. Since CHG-8812 (Nov 20) logrotate skipped /var/log/checkout because of directory permissions, so logs grew for four days; DEBUG logging since 23:10 sped it up. Compressing old logs and turning DEBUG off restored service.'
+  };
+
+  // ------------------------------------------------------------------ chart
+  function chart(title, unit, data, opts) {
+    opts = opts || {}; const W = 560, H = 120, pl = 46, pr = 8, pt = 18, pb = 18;
+    const mx = opts.max || Math.max(1, ...data) * 1.15; const x = t => pl + (W - pl - pr) * t / (N - 1); const y = v => pt + (H - pt - pb) * (1 - v / mx);
+    const pts = data.map((v, t) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+    const ticks = [0, 15, 30, 45, 60].map(t => `<text x="${x(t)}" y="${H - 4}" font-size="10" text-anchor="middle" fill="var(--muted)">${tl(t)}</text><line x1="${x(t)}" x2="${x(t)}" y1="${pt}" y2="${H - pb}" stroke="var(--border)" />`).join('');
+    const evs = (opts.events || []).map(e => { const [h, m] = e[0].split(':').map(Number); const t = h * 60 + m - 90; return t >= 0 && t < N && !isNaN(t) ? `<line x1="${x(t)}" x2="${x(t)}" y1="${pt}" y2="${H - pb}" stroke="var(--muted)" stroke-width="2" opacity=".45"><title>${esc(e[0] + ' ' + e[2])}</title></line>` : ''; }).join('');
+    const fmt = v => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : Math.round(v);
+    return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(title)}"><text x="${pl}" y="12" font-size="11" font-weight="600" fill="var(--text)">${esc(title)}</text>
+      <text x="${pl - 6}" y="${pt + 4}" font-size="10" text-anchor="end" fill="var(--muted)">${fmt(mx)}</text><text x="${pl - 6}" y="${H - pb}" font-size="10" text-anchor="end" fill="var(--muted)">0</text><text x="${pl - 6}" y="${(pt + H - pb) / 2 + 3}" font-size="9" text-anchor="end" fill="var(--muted)">${esc(unit)}</text>
+      ${ticks}${evs}<line x1="${x(37)}" x2="${x(37)}" y1="${pt}" y2="${H - pb}" stroke="var(--danger)" stroke-dasharray="4 3" />
+      <polyline points="${pts}" fill="none" stroke="${opts.color || 'var(--accent)'}" stroke-width="2" /></svg>`;
+  }
+
+  // ------------------------------------------------------------------ state & render
+  function createState(v) { return { v, I: V[v], metric: 'rps', q: '', svc: 'all', lvl: 'all', pinnedLogs: [], pinnedMetric: null, form: { start: '', cause: '', change: '', mitig: '', actions: [], summary: '' }, published: false, flags: {} }; }
+  const series = (st, f) => Array.from({ length: N }, (_, t) => f(t));
+  function filtered(st) {
+    const q = st.q.trim().toLowerCase(); const rank = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3 }; const min = st.lvl === 'error' ? 3 : st.lvl === 'warn' ? 2 : 0;
+    return st.I.logs.map((l, i) => ({ l, i })).filter(({ l }) => (st.svc === 'all' || l[1] === st.svc) && rank[l[2]] >= min && (!q || (l[1] + ' ' + l[3]).toLowerCase().includes(q)));
+  }
+  function render(st) {
+    const I = st.I;
+    $('#ch-latency').innerHTML = chart('p95 latency', 'ms', series(st, t => latency(I.key, I.S, t)), { events: I.events });
+    $('#ch-errors').innerHTML = chart('Error rate (5xx)', '%', series(st, t => errors(I.key, I.S, t)), { events: I.events, color: 'var(--danger)' });
+    const M = METRICS[st.metric]; $('#ch-extra').innerHTML = chart(M.label, M.unit, series(st, t => M.f(I.key, t)), { events: I.events, max: M.max, color: 'var(--success)' });
+    $('#pin-metric').textContent = st.pinnedMetric === st.metric ? '📌 Pinned' : '📌 Pin as evidence';
+    const rows = filtered(st);
+    $('#log-results').innerHTML = rows.length ? rows.map(({ l, i }) => `<div class="rca-log"><span class="muted">${l[0]}</span><span>${esc(l[1])}</span><span class="lv-${l[2]}">${l[2]}</span><span class="msg">${esc(l[3])}</span><button type="button" class="rca-pin${st.pinnedLogs.includes(i) ? ' on' : ''}" id="pin-${i}" data-i="${i}">${st.pinnedLogs.includes(i) ? 'pinned' : 'pin'}</button></div>`).join('') : '<div class="rca-log muted">No log lines match.</div>';
+    $('#log-count').textContent = `${rows.length} of ${I.logs.length} lines`;
+    const pins = st.pinnedLogs.map(i => `<div><b>log</b> ${I.logs[i][0]} ${esc(I.logs[i][1])}: ${esc(I.logs[i][3].slice(0, 110))}${I.logs[i][3].length > 110 ? '…' : ''}</div>`);
+    if (st.pinnedMetric) pins.unshift(`<div><b>metric</b> ${esc(METRICS[st.pinnedMetric].label)}</div>`);
+    $('#pins').innerHTML = pins.join('') || '<span class="muted">Nothing pinned yet. Pin log lines and a metric that prove the cause.</span>';
+    $('#pm-len').textContent = `${st.form.summary.trim().length} / 150 characters minimum`;
+  }
+  function onReset(st) {
+    const I = st.I;
+    $('#wo-text').innerHTML = '"Checkout was broken for about 40 minutes last night. On-call got it back, but we need the root cause and the post-mortem by noon, with actions that stop it happening again." (head of e-commerce)';
+    $('#metric-sel').innerHTML = Object.entries(METRICS).map(([k, m]) => `<option value="${k}">${esc(m.label)}</option>`).join('');
+    $('#log-svc').innerHTML = '<option value="all">All services</option>' + [...new Set(I.logs.map(l => l[1]))].sort().map(s => `<option value="${s}">${s}</option>`).join('');
+    $('#timeline').innerHTML = I.events.map(e => `<li><span class="tm">${esc(e[1] ? e[0] + ' ' + e[1] : e[0])}</span><span>${esc(e[2])}</span></li>`).join('');
+    const mins = []; for (let t = 10; t <= 50; t++) mins.push(tl(t));
+    $('#pm-start').innerHTML = '<option value="">— choose —</option>' + mins.map(m => `<option value="${m}">${m}</option>`).join('');
+    $('#pm-cause').innerHTML = CAUSES.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('');
+    $('#pm-change').innerHTML = '<option value="">— choose —</option>' + I.events.filter(e => e[3] && e[3] !== 'other').map(e => `<option value="${e[3]}">${esc((e[1] ? e[0] + ' ' + e[1] : e[0]) + ' · ' + e[2])}</option>`).join('') + '<option value="none">No change: something expired or ran out on its own</option>';
+    $('#pm-mitig').innerHTML = MITIG.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('');
+    $('#pm-actions').innerHTML = ACTIONS[I.key].map((a, i) => `<label class="chk"><input type="checkbox" id="ca-${i}" data-i="${i}"> <span>${esc(a[0])}</span></label>`).join('');
+    ['#log-q', '#pm-summary'].forEach(s => { $(s).value = ''; }); $('#metric-sel').value = 'rps'; $('#log-svc').value = 'all'; $('#log-lvl').value = 'all';
+    ['#pm-start', '#pm-cause', '#pm-change', '#pm-mitig'].forEach(s => { $(s).value = ''; }); $('#pm-msg').textContent = '';
+  }
+
+  // ------------------------------------------------------------------ checks
+  const minOf = s => { const [h, m] = s.split(':').map(Number); return h * 60 + m - 90; };
+  const chk = {
+    start: st => { if (!st.form.start) return 'Set when customer impact started.'; const d = minOf(st.form.start) - st.I.S; if (st.form.start === '02:07' || st.form.start === '02:02') return st.form.start === '02:07' ? '02:07 is when the alert fired, not when impact started: the alert waits for 5 minutes above the threshold.' : '02:02 is just "alert time minus 5 minutes". Read the charts instead: where do latency and errors leave the baseline?'; if (Math.abs(d) > 1) return d > 0 ? 'Impact started earlier than that: look where latency and errors leave the baseline.' : 'That\'s before anything was wrong for customers.'; return true; },
+    evidence: st => { const keyLog = st.pinnedLogs.some(i => st.I.logs[i][4]); if (!keyLog) return 'Pin a log line that shows the actual failure mechanism (not just the 5xx or the alert).'; if (st.pinnedMetric !== st.I.metric) return st.pinnedMetric ? 'The pinned metric doesn\'t show the cause. Which metric moves together with the failure in your log line?' : 'Pin the metric that shows the cause (use "Add a metric").'; return true; },
+    cause: st => { const f = st.form; if (!f.cause || !f.change) return 'Choose the root cause and the change behind it.'; if (f.cause !== st.I.cause) return 'That root cause doesn\'t explain the evidence you pinned.'; if (f.change !== st.I.change) return 'Right failure, wrong change: which change (or lack of one) actually made it happen?'; return true; },
+    fix: st => { const f = st.form; if (f.mitig !== st.I.mitig) return f.mitig ? 'That isn\'t what restored service (check the end of the timeline).' : 'Choose what restored service.'; const A = ACTIONS[st.I.key]; const bad = f.actions.filter(i => !A[i][1]); if (bad.length) return 'At least one corrective action treats a symptom, hides the problem or targets a red herring.'; if (A.some((a, i) => a[1] && !f.actions.includes(i))) return 'Some corrective actions that prevent a repeat are missing.'; return true; }
+  };
+  const ready = st => [chk.start, chk.evidence, chk.cause, chk.fix].every(f => f(st) === true);
+
+  let lab;
+  lab = Lab({
+    id: 'incident-rca-lab', variants: 3, terminal: null, createState, render, onReset,
+    objectives: [
+      { text: 'Scope the impact: when did customer impact really start? (The alert fired at 02:07.)', check: st => chk.start(st),
+        hints: ['Alerts have a "for" duration: this one waits 5 minutes above 2 s before firing.', 'Find the minute where p95 latency and the error rate leave their baseline.', st => `Impact started at <b>${tl(st.I.S)}</b> (±1 min is accepted).`] },
+      { text: 'Pin the evidence: a log line that shows the failure mechanism, and the metric that shows the cause.', check: st => chk.evidence(st),
+        hints: ['Search the logs for errors and warnings around the impact start, then look for the same story in a metric.', st => ({ pool: 'Search for <code>pool</code> or <code>Hikari</code>, then add the DB pool metric.', cert: 'Search for <code>tls</code> or <code>certificate</code>, then add the TLS handshake errors metric.', disk: 'Search for <code>space</code> or <code>logrotate</code>, then add the disk usage metric.' })[st.I.key], st => ({ pool: 'Pin "Connection is not available… total=20, active=20" (or the leak detection warning) and pin "DB connection pool in use".', cert: 'Pin "remote error: tls: expired certificate" (or the cert-agent warning) and pin "Upstream TLS handshake errors".', disk: 'Pin "no space left on device" (or the logrotate error) and pin "Disk used, /var on checkout nodes".' })[st.I.key]] },
+      { text: 'Name the root cause and the change (or lack of one) behind it, not just the loudest symptom.', check: st => chk.cause(st),
+        hints: [st => ({ pool: 'Something happens at 02:00 every night without breaking checkout. What changed tonight?', cert: 'Two changes happened just before 02:00, but neither touches payments. Look at the exact time the errors started: 02:00:00.', disk: 'The traffic spike and the search deploy are close to 02:03, but the disk had been filling for days. Why did logs stop rotating?' })[st.I.key], 'The root cause explains every piece of evidence; a red herring only lines up in time.', st => ({ pool: 'Connection pool exhausted, caused by the 01:52 deploy of checkout-api 2.14.0.', cert: 'Expired TLS client certificate, with no change behind it (time-based expiry).', disk: 'Disk full, caused by CHG-8812 (the logrotate rule since Nov 20). DEBUG logging only sped it up.' })[st.I.key]] },
+      { text: 'Choose what restored service, and the corrective actions that really prevent a repeat.', check: st => chk.fix(st),
+        hints: ['The last entry on the timeline says how on-call recovered.', 'Good actions fix the defect, detect it earlier next time, or make the failure impossible. Avoid actions that hide symptoms, weaken security or chase a red herring.', st => `Mitigation: <b>${esc(MITIG.find(m => m[0] === st.I.mitig)[1])}</b>. Corrective actions: the first three.`] },
+      { text: 'Publish the post-mortem with a blameless summary (at least 150 characters).', check: st => st.published || (ready(st) ? 'Write the summary and press Publish.' : 'Complete the other sections first.'),
+        hints: ['Cover what happened, the customer impact and its duration, the cause, and how it was fixed.', 'Blameless: describe systems and decisions, not people.', 'Example: "Between [start] and 02:41 UTC checkouts failed because [cause]. [Trigger]. [Mitigation] restored service."'] }
+    ],
+    solution(st) {
+      const I = st.I; const term = { pool: 'pool', cert: 'tls', disk: 'space' }[I.key]; const keyIdx = I.logs.findIndex(l => l[4] && l[2] === 'ERROR' && (l[1] + ' ' + l[3]).toLowerCase().includes(term));
+      const good = ACTIONS[I.key].map((a, i) => [a, i]).filter(x => x[0][1]).map(x => x[1]);
+      return [
+        { note: 'Latency and errors leave the baseline before the alert: the alert waits 5 minutes. Note the minute.', run: api => api.fill('#pm-start', tl(I.S)) },
+        { note: 'Look at the metric that might explain it.', run: api => api.fill('#metric-sel', I.metric) },
+        { note: { pool: 'The pool climbs from 01:52 (the deploy) and hits 20/20 at 02:04. DB CPU at 02:00 is just the nightly backup.', cert: 'TLS handshake errors jump from 0 at exactly 02:00.', disk: '/var was already at 91% at 01:30 and hits 100% at 02:03.' }[I.key], run: api => api.click('#pin-metric') },
+        { note: 'Search the logs for the failure mechanism.', run: api => api.fill('#log-q', term) },
+        { note: { pool: '"Connection is not available… active=20, waiting=143": every connection is taken.', cert: '"tls: expired certificate": the provider rejects our client certificate.', disk: '"no space left on device": writes are failing.' }[I.key], run: api => api.click('#pin-' + keyIdx) },
+        { run: api => api.fill('#pm-cause', I.cause) },
+        { note: { pool: 'The leak warning points at LoyaltyClient, new in 2.14.0.', cert: 'Nothing changed: the certificate expired on schedule, and the 7-day warning went to an unwatched mailbox.', disk: 'logrotate has been skipping /var/log/checkout since CHG-8812.' }[I.key], run: api => api.fill('#pm-change', I.change) },
+        { run: api => api.fill('#pm-mitig', I.mitig) },
+        ...good.map(i => ({ run: api => api.check('#ca-' + i, true) })),
+        { note: 'Blameless summary: impact, cause, fix.', run: api => api.fill('#pm-summary', SUMMARY[I.key], { instant: true }) },
+        { run: api => api.click('#pm-publish') }
+      ];
+    },
+    debrief: [
+      { title: 'Impact starts before the alert', text: 'Alerts wait out a "for" window to avoid noise. The post-mortem timeline uses the minute the metrics left their baseline, plus time to detect.' },
+      { title: 'Correlation needs a mechanism', text: 'The backup, the frontend deploy and the traffic spike all line up in time. Only the cause explains the log line and the metric you pinned.' },
+      { title: 'Not every incident has a change', text: 'Expiring certificates, filling disks and quotas break things on a schedule. "What changed?" has to include "what ran out?".' },
+      { title: 'Latent defect vs trigger', text: 'The logrotate rule broke days before; DEBUG logging only made it happen sooner. Fix the latent defect, and treat the trigger as a contributing factor.' },
+      { title: 'Corrective actions that work', text: 'Fix the defect, detect earlier (pool, cert expiry, disk alerts with an owner), and make it hard to repeat. A bigger pool, no TLS checks or nightly reboots only hide the problem.' },
+      { title: 'Blameless writing', text: 'Describe systems, signals and decisions, not who made a mistake. That keeps people reporting problems early.' }
+    ]
+  });
+
+  // ------------------------------------------------------------------ wiring
+  const S = () => lab.state;
+  const upd = fn => e => { fn(S(), e); lab.refresh(); };
+  $('#metric-sel').addEventListener('change', upd((st, e) => { st.metric = e.target.value; }));
+  $('#pin-metric').addEventListener('click', upd(st => { st.pinnedMetric = st.pinnedMetric === st.metric ? null : st.metric; }));
+  $('#log-q').addEventListener('input', upd((st, e) => { st.q = e.target.value; }));
+  $('#log-svc').addEventListener('change', upd((st, e) => { st.svc = e.target.value; }));
+  $('#log-lvl').addEventListener('change', upd((st, e) => { st.lvl = e.target.value; }));
+  $('#log-results').addEventListener('click', upd((st, e) => { const b = e.target.closest('.rca-pin'); if (!b) return; const i = +b.dataset.i; st.pinnedLogs = st.pinnedLogs.includes(i) ? st.pinnedLogs.filter(x => x !== i) : st.pinnedLogs.concat(i); }));
+  [['#pm-start', 'start'], ['#pm-cause', 'cause'], ['#pm-change', 'change'], ['#pm-mitig', 'mitig']].forEach(([s, k]) => $(s).addEventListener('change', upd((st, e) => { st.form[k] = e.target.value; st.published = false; })));
+  $('#pm-actions').addEventListener('change', upd(st => { st.form.actions = [...document.querySelectorAll('#pm-actions input:checked')].map(x => +x.dataset.i); st.published = false; }));
+  $('#pm-summary').addEventListener('input', upd((st, e) => { st.form.summary = e.target.value; }));
+  $('#pm-publish').addEventListener('click', upd(st => {
+    const m = $('#pm-msg');
+    if (!ready(st)) { m.innerHTML = '<span class="bad-t">Not ready: check the open objectives.</span>'; return; }
+    if (st.form.summary.trim().length < 150) { m.innerHTML = '<span class="bad-t">The summary is too short (150 characters minimum).</span>'; return; }
+    st.published = true; m.innerHTML = '<span class="ok-t">Published to the incident review channel.</span>';
+  }));
+})();
+</script>
+</body>
+</html>

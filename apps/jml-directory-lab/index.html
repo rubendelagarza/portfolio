@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: Joiner–mover–leaver in the directory — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .jm-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .jm-card h3 { margin: 0 0 8px; font-size: 15px; }
+  table.jm-t { width: 100%; font-size: 12.5px; border-collapse: collapse; } table.jm-t td, table.jm-t th { padding: 4px 5px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  table.jm-t tr.sel td { background: var(--bg); }
+  .jm-grid { display: grid; grid-template-columns: 150px 1fr; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .jm-grid input[type=text], .jm-grid input[type=date], .jm-grid select { width: 100%; font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); box-sizing: border-box; }
+  .jm-groups { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12.5px; }
+  .jm-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; font-size: 13px; }
+  .jm-row select { width: auto; font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .jm-btn { padding: 4px 10px; font-size: 12.5px; }
+  .jm-chip { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--border-strong); margin: 1px 2px 1px 0; }
+  .jm-log { font-family: var(--mono); font-size: 11.5px; max-height: 160px; overflow: auto; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 28</div>
+    <h1>Lab: Joiner–mover–leaver in the directory</h1>
+    <p>HR's weekly batch is in: a new hire, a transfer and a leaver. Apply it with the role templates, and while you are in there, compare the directory with HR's roster: last month's batch left something wrong.</p>
+    <div class="lab-meta"><span class="pill">Beginner–Intermediate</span><span class="pill">~12 min</span><span class="pill">Identity lifecycle · RBAC templates · audit</span><span class="pill">3 randomized faults</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> the joiner–mover–leaver lifecycle with role templates (birthright access), removing old access on a transfer (privilege creep), disabling instead of deleting and handing over a leaver's resources, contractor end dates, rehires matched by employee ID, and reconciling the directory against the HR source of truth.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="jm-card">
+          <h3>Directory · Users</h3>
+          <table class="jm-t" id="users"></table>
+          <div class="jm-row"><button class="btn jm-btn" id="b-new" type="button">+ New user</button></div>
+        </div>
+
+        <div class="jm-card" id="editor">
+          <h3 id="ed-title">Select a user</h3>
+          <div class="jm-grid">
+            <label for="f-name">Display name</label><input type="text" id="f-name" />
+            <label for="f-emp">Employee ID</label><input type="text" id="f-emp" />
+            <label for="f-login">Login</label><input type="text" id="f-login" />
+            <label for="f-dept">Department</label><select id="f-dept"><option>Sales</option><option>Finance</option></select>
+            <label for="f-title">Job title</label><select id="f-title"></select>
+            <label for="f-mgr">Manager</label><select id="f-mgr"></select>
+            <label for="f-end">Account end date</label><input type="date" id="f-end" />
+            <label>Groups</label><div class="jm-groups" id="f-groups"></div>
+            <label>Owns</label><div id="f-owns" style="font-size:12.5px"></div>
+            <label for="f-ref">Change reference</label><input type="text" id="f-ref" placeholder="e.g. HR-88213 (required to save)" />
+          </div>
+          <div class="jm-row">
+            <button class="btn jm-btn" id="b-template" type="button">Apply role template for title</button>
+            <span>Copy access from</span><select id="f-copy"></select><button class="btn jm-btn" id="b-copy" type="button">Copy</button>
+          </div>
+          <div class="jm-row">
+            <button class="btn primary jm-btn" id="b-save" type="button">Save</button>
+            <button class="btn jm-btn" id="b-disable" type="button">Disable account</button>
+            <button class="btn jm-btn" id="b-enable" type="button">Enable account</button>
+            <button class="btn jm-btn" id="b-transfer" type="button">Transfer owned resources to manager</button>
+            <button class="btn jm-btn" id="b-delete" type="button" style="color:var(--danger)">Delete account</button>
+            <span id="ed-msg" style="font-size:12.5px"></span>
+          </div>
+        </div>
+
+        <div class="jm-card"><h3>Audit log</h3><div class="jm-log" id="audit"></div></div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3>HR batch · week 51</h3><div id="batch" style="font-size:13px"></div></div>
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+        <div class="panel"><h3>Role templates (birthright access)</h3><div id="templates" style="font-size:12.5px"></div></div>
+        <div class="panel"><h3>HR roster (source of truth)</h3><div id="roster" style="font-size:12px"></div></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 28 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script>
+(function () {
+  const esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const GROUPS = ['staff', 'sales', 'crm-users', 'crm-admin', 'finance', 'erp-ap', 'staff-contractors', 'vpn-users'];
+  const TPL = { 'Sales rep': ['staff', 'sales', 'crm-users'], 'Sales manager': ['staff', 'sales', 'crm-users', 'crm-admin'], 'Finance analyst': ['staff', 'finance', 'erp-ap'], 'Finance manager': ['staff', 'finance', 'erp-ap'], 'Contractor (sales)': ['staff-contractors', 'vpn-users'] };
+  const VARIANTS = [{ fault: 'creep' }, { fault: 'stale' }, { fault: 'contractor' }];
+  const same = (a, b) => a.slice().sort().join() === b.slice().sort().join();
+
+  function createState(v) {
+    const V = VARIANTS[v];
+    const u = (login, name, emp, dept, title, mgr, extra) => Object.assign({ login, name, emp, dept, title, mgr, status: 'Active', end: '', groups: TPL[title].slice(), owns: [] }, extra || {});
+    const users = [
+      u('rluna', 'Ricardo Luna', 'E10101', 'Sales', 'Sales manager', ''),
+      u('lgarcia', 'Laura García', 'E10007', 'Finance', 'Finance manager', ''),
+      u('jtrevino', 'Jorge Treviño', 'E10952', 'Finance', 'Finance analyst', 'lgarcia'),
+      u('dsantos', 'Daniel Santos', 'E10218', 'Finance', 'Finance analyst', 'lgarcia', { owns: ['Mailbox ap-invoices@contoso.com', 'Report "Weekly AP aging" (scheduled)'] }),
+      u('cmendez', 'Carla Méndez', 'E10388', 'Sales', 'Sales rep', 'rluna', V.fault === 'creep' ? { groups: ['staff', 'sales', 'crm-users', 'finance', 'erp-ap'] } : {}),
+      u('pvillarreal', 'Pedro Villarreal', 'E10501', 'Sales', 'Sales rep', 'rluna', V.fault === 'stale' ? { owns: ['Shared drive "Vendor onboarding"'] } : {}),
+      u('lortega', 'Luis Ortega', 'C20417', 'Sales', 'Contractor (sales)', 'rluna', { end: V.fault === 'contractor' ? '' : '2027-01-31' })
+    ];
+    if (V.fault === 'contractor') users.push(u('amartinez', 'Ana Martínez', 'E10442', 'Sales', 'Sales rep', 'rluna', { status: 'Disabled', groups: [], end: '' }));
+    const roster = [['E10101', 'Ricardo Luna', 'Sales', 'Sales manager', 'Employed', ''], ['E10007', 'Laura García', 'Finance', 'Finance manager', 'Employed', ''], ['E10952', 'Jorge Treviño', 'Sales', 'Sales rep (from 2026-12-14)', 'Employed', ''], ['E10218', 'Daniel Santos', 'Finance', 'Finance analyst', 'Left 2026-12-11', ''],
+      ['E10388', 'Carla Méndez', 'Sales', V.fault === 'creep' ? 'Sales rep (moved from Finance 2026-11-16)' : 'Sales rep', 'Employed', ''], ['E10501', 'Pedro Villarreal', 'Sales', 'Sales rep', V.fault === 'stale' ? 'Left 2026-11-28' : 'Employed', ''], ['C20417', 'Luis Ortega', 'Sales', 'Contractor (sales)', 'Contract', 'ends 2027-01-31'], ['E10951', 'Mariana Ríos', 'Sales', 'Sales rep', 'Starts 2026-12-14', '']];
+    if (V.fault === 'contractor') roster.push(['E10442', 'Ana Martínez', 'Sales', 'Sales rep (rehire)', 'Starts 2026-12-14', '']);
+    const batch = [['JOIN', 'Mariana Ríos', 'E10951', 'Sales rep, Sales, manager Ricardo Luna, login mrios'], ['MOVE', 'Jorge Treviño', 'E10952', 'Finance analyst → Sales rep, manager Ricardo Luna'], ['LEAVE', 'Daniel Santos', 'E10218', 'Last day 2026-12-11. Hand his resources to his manager.']];
+    if (V.fault === 'contractor') batch.splice(1, 0, ['JOIN', 'Ana Martínez', 'E10442', 'Sales rep, Sales, manager Ricardo Luna (rehire, worked here 2021–2024)']);
+    return { v, V, users, roster, batch, sel: null, isNew: false, flags: {}, audit: ['2026-11-16 HR-87412 UPDATE cmendez Finance → Sales/Sales rep'].concat(V.fault === 'stale' ? ['2026-11-28 HR-87790 LEAVE pvillarreal: ticket closed by automation (job timed out)'] : []) };
+  }
+  const find = (st, login) => st.users.find(x => x.login === login);
+
+  // ------------------------------------------------------------------ render
+  function render(st) {
+    $('#users').innerHTML = '<tr><th>Name</th><th>Login</th><th>Emp ID</th><th>Dept / title</th><th>Manager</th><th>Status</th><th>Groups</th><th></th></tr>' + st.users.map(u => `<tr class="${st.sel === u.login ? 'sel' : ''}"><td>${esc(u.name)}</td><td>${u.login}</td><td>${u.emp}</td><td>${u.dept} · ${esc(u.title)}${u.end ? `<br><span class="muted">ends ${u.end}</span>` : ''}</td><td>${u.mgr || '—'}</td><td>${u.status === 'Active' ? '<span class="ok-t">Active</span>' : '<span class="muted">' + u.status + '</span>'}</td><td>${u.groups.map(g => `<span class="jm-chip">${g}</span>`).join('') || '<span class="muted">none</span>'}</td><td><button class="btn jm-btn" type="button" id="open-${u.login}" data-l="${u.login}">Open</button></td></tr>`).join('');
+    const u = st.sel && find(st, st.sel);
+    $('#ed-title').textContent = st.isNew ? 'New user' : u ? `${u.name} (${u.login}) · ${u.status}` : 'Select a user (Open) or create one';
+    $('#f-owns').innerHTML = u && u.owns.length ? u.owns.map(o => esc(o)).join('<br>') : '<span class="muted">nothing</span>';
+    $('#audit').innerHTML = st.audit.slice().reverse().map(a => esc(a)).join('<br>');
+    $('#roster').innerHTML = '<table class="jm-t"><tr><th>ID</th><th>Name</th><th>Role</th><th>Status</th></tr>' + st.roster.map(r => `<tr><td>${r[0]}</td><td>${esc(r[1])}</td><td>${r[2]} · ${esc(r[3])}</td><td>${r[4]}${r[5] ? '<br>' + r[5] : ''}</td></tr>`).join('') + '</table>';
+  }
+  function loadEditor(st, u) {
+    const mgrs = st.users.filter(x => x.status === 'Active' && /manager/i.test(x.title));
+    $('#f-mgr').innerHTML = '<option value="">—</option>' + mgrs.map(m => `<option value="${m.login}">${esc(m.name)}</option>`).join('');
+    $('#f-copy').innerHTML = st.users.map(m => `<option value="${m.login}">${esc(m.name)}</option>`).join('');
+    $('#f-title').innerHTML = Object.keys(TPL).map(t => `<option>${t}</option>`).join('');
+    $('#f-groups').innerHTML = GROUPS.map(g => `<label><input type="checkbox" id="g-${g}" data-g="${g}"> ${g}</label>`).join('');
+    const x = u || { name: '', emp: '', login: '', dept: 'Sales', title: 'Sales rep', mgr: '', end: '', groups: [] };
+    $('#f-name').value = x.name; $('#f-emp').value = x.emp; $('#f-login').value = x.login; $('#f-login').readOnly = !!u; $('#f-dept').value = x.dept; $('#f-title').value = x.title; $('#f-mgr').value = x.mgr; $('#f-end').value = x.end;
+    GROUPS.forEach(g => { $('#g-' + g).checked = x.groups.includes(g); }); $('#f-ref').value = ''; $('#ed-msg').textContent = '';
+  }
+
+  // ------------------------------------------------------------------ checks
+  function joinerOk(st, emp, login, name) {
+    const us = st.users.filter(x => x.emp === emp && x.status !== 'Deleted');
+    if (!us.length) return `${name} (${emp}) has no account yet.`;
+    if (us.length > 1) return `${name} (${emp}) now has ${us.length} accounts. A rehire reuses her existing account (same employee ID).`;
+    const u = us[0]; if (u.status !== 'Active') return `${name}'s account is not active.`;
+    if (u.dept !== 'Sales' || u.title !== 'Sales rep') return `${name} should be Sales · Sales rep.`;
+    if (u.mgr !== 'rluna') return `${name}'s manager should be Ricardo Luna.`;
+    if (!same(u.groups, TPL['Sales rep'])) return `${name}'s groups should be exactly the Sales rep template (${TPL['Sales rep'].join(', ')}).`;
+    return true;
+  }
+  function moverOk(st) { const u = find(st, 'jtrevino'); if (!u) return 'jtrevino is missing.'; if (u.dept !== 'Sales' || u.title !== 'Sales rep' || u.mgr !== 'rluna') return 'Jorge should be Sales · Sales rep, reporting to Ricardo Luna.'; const extra = u.groups.filter(g => !TPL['Sales rep'].includes(g)); if (extra.length) return `Jorge still has ${extra.join(', ')} from Finance (privilege creep).`; if (!same(u.groups, TPL['Sales rep'])) return 'Jorge is missing part of the Sales rep template.'; return true; }
+  function leaverOk(st, login, mgr, name) { const u = find(st, login); if (!u) return `${name} was deleted.`; if (u.status !== 'Disabled') return `${name}'s account is still active.`; if (u.groups.length) return `${name} is still in ${u.groups.join(', ')}.`; if (u.owns.length) return `${name} still owns ${u.owns.length} resource(s): hand them to the manager.`; if (!find(st, mgr).owns.length) return 'The resources weren\'t transferred to the manager.'; return true; }
+  function hiddenOk(st) {
+    const f = st.V.fault;
+    if (f === 'creep') { const u = find(st, 'cmendez'); if (!same(u.groups, TPL['Sales rep'])) return 'Compare each user\'s groups with their current role and the HR roster.'; return true; }
+    if (f === 'stale') { const r = leaverOk(st, 'pvillarreal', 'rluna', 'Pedro Villarreal'); return r === true ? true : 'Compare each account\'s status with the HR roster.'; }
+    const l = find(st, 'lortega'); if (l.end !== '2027-01-31') return 'Compare each account with the HR roster: contracts end.';
+    return joinerOk(st, 'E10442', 'amartinez', 'Ana Martínez');
+  }
+  const deleted = st => st.flags.deleted ? `You deleted ${st.flags.deleted}. Leavers are disabled, not deleted: their mailbox, files and audit trail are needed. Reset to try again.` : null;
+
+  let lab;
+  lab = Lab({
+    id: 'jml-directory-lab', variants: 3, terminal: null, createState, render,
+    onReset: st => { loadEditor(st, null); $('#batch').innerHTML = st.batch.map(b => `<div style="margin-bottom:6px"><b>${b[0]}</b> ${esc(b[1])} <span class="muted">(${b[2]})</span><br><span class="muted">${esc(b[3])}</span></div>`).join('') + '<div class="muted" style="font-size:12px">Change reference for this batch: <b>HR-88213</b></div>'; $('#templates').innerHTML = Object.entries(TPL).map(([t, g]) => `<div><b>${t}</b>: ${g.join(', ')}</div>`).join(''); },
+    objectives: [
+      { text: 'Joiner: create Mariana Ríos with the Sales rep template.', check: st => deleted(st) || joinerOk(st, 'E10951', 'mrios', 'Mariana Ríos'),
+        hints: ['Birthright access comes from the role template, not from copying a colleague.', 'New user → name, employee ID, login, Sales, Sales rep, manager Ricardo Luna → "Apply role template" → reference HR-88213 → Save.', 'Groups must be exactly staff, sales, crm-users.'] },
+      { text: 'Mover: Jorge Treviño moves to Sales. He gets the new access and loses the old.', check: st => deleted(st) || moverOk(st),
+        hints: ['A transfer is "remove old access, then add new", not "add new".', 'Open Jorge, set Sales / Sales rep / Ricardo Luna, then Apply role template (it replaces the groups).', 'His groups must end as staff, sales, crm-users: no finance, no erp-ap.'] },
+      { text: 'Leaver: Daniel Santos is disabled (not deleted), out of every group, and his resources go to his manager.', check: st => deleted(st) || leaverOk(st, 'dsantos', 'lgarcia', 'Daniel Santos'),
+        hints: ['Deleting loses the mailbox, files and audit trail. Disable.', 'Open Daniel: Transfer owned resources to manager, untick every group, Save with the reference, then Disable account.', 'Order: transfer → remove groups (Save, ref HR-88213) → Disable.'] },
+      { text: 'Reconcile with the HR roster: fix what last month\'s changes left wrong.', check: st => deleted(st) || hiddenOk(st),
+        hints: ['Go through the HR roster line by line and compare status, role, groups and end dates with the directory.', st => ({ creep: 'Someone moved last month. Do their groups match their current role?', stale: 'Someone in the roster has already left. What does the directory say?', contractor: 'Contracts have end dates, and one "new hire" has worked here before (same employee ID).' })[st.V.fault], st => ({ creep: 'Carla Méndez still has finance and erp-ap from Finance: Apply role template (Sales rep) and Save.', stale: 'Pedro Villarreal left on 2026-11-28 but is active and owns a shared drive: transfer to Ricardo Luna, remove groups, Save, Disable.', contractor: 'Luis Ortega: end date 2027-01-31. Ana Martínez (E10442): open her disabled account, Enable it, set Sales rep / Ricardo Luna, apply the template and Save. Don\'t create a second account.' })[st.V.fault]] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [];
+      const open = l => ({ run: api => api.click('#open-' + l) });
+      const ref = { run: api => api.fill('#f-ref', 'HR-88213') }; const save = { run: api => api.click('#b-save') };
+      s.push({ note: 'Joiner: new account from the Sales rep template.', run: api => api.click('#b-new') }, { run: api => api.fill('#f-name', 'Mariana Ríos') }, { run: api => api.fill('#f-emp', 'E10951') }, { run: api => api.fill('#f-login', 'mrios') }, { run: api => api.fill('#f-dept', 'Sales') }, { run: api => api.fill('#f-title', 'Sales rep') }, { run: api => api.fill('#f-mgr', 'rluna') }, { run: api => api.click('#b-template') }, ref, save);
+      s.push({ note: 'Mover: new role, and the template replaces the Finance groups.', run: api => api.click('#open-jtrevino') }, { run: api => api.fill('#f-dept', 'Sales') }, { run: api => api.fill('#f-title', 'Sales rep') }, { run: api => api.fill('#f-mgr', 'rluna') }, { run: api => api.click('#b-template') }, ref, save);
+      const leave = (l, note) => [{ note, run: api => api.click('#open-' + l) }, { run: api => api.click('#b-transfer') }, ...GROUPS.map(g => ({ run: api => api.check('#g-' + g, false) })), ref, save, { run: api => api.click('#b-disable') }];
+      s.push(...leave('dsantos', 'Leaver: hand over the mailbox and report, remove groups, then disable. Never delete.'));
+      if (V.fault === 'creep') s.push({ note: 'The roster says Carla moved from Finance in November, but she kept finance and erp-ap.', run: api => api.click('#open-cmendez') }, { run: api => api.click('#b-template') }, ref, save);
+      if (V.fault === 'stale') s.push(...leave('pvillarreal', 'The roster says Pedro left on 2026-11-28, but his account is active and owns a shared drive.'));
+      if (V.fault === 'contractor') {
+        s.push({ note: 'Luis is a contractor: his account must end with his contract.', run: api => api.click('#open-lortega') }, { run: api => api.fill('#f-end', '2027-01-31', { instant: true }) }, ref, save);
+        s.push({ note: 'Ana is a rehire (same employee ID E10442): reuse her account instead of creating a duplicate.', run: api => api.click('#open-amartinez') }, { run: api => api.click('#b-enable') }, { run: api => api.fill('#f-dept', 'Sales') }, { run: api => api.fill('#f-title', 'Sales rep') }, { run: api => api.fill('#f-mgr', 'rluna') }, { run: api => api.click('#b-template') }, ref, save);
+      }
+      return s;
+    },
+    debrief: [
+      { title: 'Templates, not copies', text: 'Birthright access comes from the role template. "Copy access from a colleague" copies their history too: every exception and leftover they have.' },
+      { title: 'Movers lose old access', text: 'Most privilege creep comes from transfers that only added access. A move replaces the old role\'s access with the new one\'s.' },
+      { title: 'Leavers: disable, hand over, remove', text: 'Disable (don\'t delete), transfer owned resources to the manager, and remove group memberships so group-based access stops everywhere.' },
+      { title: 'HR is the source of truth', text: 'Reconcile the directory against HR regularly: leavers nobody processed, transfers that kept old access, contractors without end dates.' },
+      { title: 'Match people by employee ID', text: 'A rehire has the same employee ID. Reactivating the old account keeps one identity and history; creating a new one makes a duplicate person.' },
+      { title: 'Every change has a reference', text: 'The ticket reference in the audit log links each change to an approved request, which is what auditors check.' }
+    ]
+  });
+
+  // ------------------------------------------------------------------ wiring
+  const S = () => lab.state; const msg = h => { $('#ed-msg').innerHTML = h; };
+  const upd = fn => e => { fn(S(), e); lab.refresh(); };
+  const cur = st => st.sel && find(st, st.sel);
+  const log = (st, m) => st.audit.push(`2026-12-14 ${$('#f-ref').value.trim() || '(no ref)'} ${m}`);
+  $('#users').addEventListener('click', upd((st, e) => { const b = e.target.closest('button[data-l]'); if (!b) return; st.sel = b.dataset.l; st.isNew = false; loadEditor(st, find(st, st.sel)); }));
+  $('#b-new').addEventListener('click', upd(st => { st.sel = null; st.isNew = true; loadEditor(st, null); }));
+  $('#b-template').addEventListener('click', upd(() => { const g = TPL[$('#f-title').value] || []; GROUPS.forEach(x => { $('#g-' + x).checked = g.includes(x); }); msg('Groups set from the template. Save to apply.'); }));
+  $('#b-copy').addEventListener('click', upd(st => { const src = find(st, $('#f-copy').value); if (!src) return; GROUPS.forEach(x => { if (src.groups.includes(x)) $('#g-' + x).checked = true; }); msg(`Copied ${src.name}'s groups (${src.groups.join(', ') || 'none'}). Save to apply.`); }));
+  $('#b-save').addEventListener('click', upd(st => {
+    if (!$('#f-ref').value.trim()) { msg('<span class="bad-t">A change reference is required.</span>'); return; }
+    const groups = GROUPS.filter(g => $('#g-' + g).checked);
+    const data = { name: $('#f-name').value.trim(), emp: $('#f-emp').value.trim(), dept: $('#f-dept').value, title: $('#f-title').value, mgr: $('#f-mgr').value, end: $('#f-end').value, groups };
+    if (st.isNew) {
+      const login = $('#f-login').value.trim().toLowerCase(); if (!login || !data.name || !data.emp) { msg('<span class="bad-t">Name, employee ID and login are required.</span>'); return; }
+      if (find(st, login)) { msg('<span class="bad-t">That login already exists.</span>'); return; }
+      st.users.push(Object.assign({ login, status: 'Active', owns: [] }, data)); st.sel = login; st.isNew = false; $('#f-login').readOnly = true; log(st, `JOIN ${login} created (${data.title}) groups=${groups.join(',')}`); msg('<span class="ok-t">User created.</span>'); return;
+    }
+    const u = cur(st); if (!u) { msg('Open a user first.'); return; }
+    const removed = u.groups.filter(g => !groups.includes(g)), added = groups.filter(g => !u.groups.includes(g));
+    Object.assign(u, data); log(st, `UPDATE ${u.login} ${data.dept}/${data.title} mgr=${data.mgr || '-'}${data.end ? ' end=' + data.end : ''}${added.length ? ' +' + added.join(',+') : ''}${removed.length ? ' -' + removed.join(',-') : ''}`); msg('<span class="ok-t">Saved.</span>');
+  }));
+  $('#b-disable').addEventListener('click', upd(st => { const u = cur(st); if (!u) return; u.status = 'Disabled'; log(st, `DISABLE ${u.login}`); msg('<span class="ok-t">Account disabled.</span>'); }));
+  $('#b-enable').addEventListener('click', upd(st => { const u = cur(st); if (!u) return; u.status = 'Active'; log(st, `ENABLE ${u.login}`); msg('<span class="ok-t">Account enabled. Review its groups and role, then Save.</span>'); }));
+  $('#b-transfer').addEventListener('click', upd(st => { const u = cur(st); if (!u) return; const m = find(st, u.mgr); if (!m) { msg('<span class="bad-t">No manager set.</span>'); return; } if (!u.owns.length) { msg('Nothing to transfer.'); return; } m.owns.push(...u.owns); log(st, `TRANSFER ${u.login} → ${m.login}: ${u.owns.join('; ')}`); u.owns = []; msg(`<span class="ok-t">Transferred to ${esc(m.name)}.</span>`); }));
+  $('#b-delete').addEventListener('click', upd(st => { const u = cur(st); if (!u) return; st.users = st.users.filter(x => x !== u); st.flags.deleted = u.name; log(st, `DELETE ${u.login}`); st.sel = null; msg('<span class="bad-t">Account deleted.</span>'); }));
+})();
+</script>
+</body>
+</html>

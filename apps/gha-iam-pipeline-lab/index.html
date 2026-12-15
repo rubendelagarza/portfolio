@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lab: IAM config pipeline in GitHub Actions — Ruben de la Garza</title>
+<link rel="stylesheet" href="../../assets/style.css" />
+<link rel="stylesheet" href="../../assets/lab.css" />
+<style>
+  .gh-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 12px 14px; margin-bottom: 14px; }
+  .gh-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .gh-tabs { display: flex; gap: 6px; margin-bottom: 6px; }
+  .gh-tabs button { font-size: 12.5px; padding: 3px 10px; }
+  .gh-tabs button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .gh-tabs button:not(.on) { background: transparent; color: var(--text); border: 1px solid var(--border-strong); }
+  #force { background: transparent; color: var(--danger); border: 1px solid var(--danger); }
+  .gh-code { width: 100%; box-sizing: border-box; font-family: var(--mono); font-size: 12px; line-height: 1.45; min-height: 300px; padding: 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .gh-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+  .gh-row input[type=text] { font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .gh-run { border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; margin-bottom: 6px; font-size: 13px; }
+  .gh-jobs { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+  .gh-job { font-size: 11.5px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--border-strong); }
+  .gh-job.success { border-color: var(--success); color: var(--success); } .gh-job.failure { border-color: var(--danger); color: var(--danger); } .gh-job.waiting { border-color: var(--warn); color: var(--warn); } .gh-job.skipped { opacity: .5; }
+  .gh-log { font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; max-height: 260px; overflow: auto; margin-top: 6px; }
+  .gh-small { font-size: 12px; }
+  .gh-btn { padding: 3px 10px; font-size: 12.5px; }
+</style>
+</head>
+<body>
+
+<header class="topnav">
+  <div class="container inner">
+    <div class="brand">Ruben de la Garza <span>· Portfolio</span></div>
+    <nav><a href="../../index.html">&larr; All labs</a></nav>
+  </div>
+</header>
+
+<div class="app-header">
+  <div class="container">
+    <div class="crumbs">Portfolio / Labs / 32</div>
+    <h1>Lab: IAM config pipeline in GitHub Actions</h1>
+    <p>The Keycloak realm for Pulse lives in Git as <code>realm-contoso.json</code>, and a workflow deploys it dev → test → prod. Today something went wrong. Find it in the runs, fix it through the pipeline (not by hand in prod), and add the guard rails that would have stopped it.</p>
+    <div class="lab-meta"><span class="pill">Intermediate–Advanced</span><span class="pill">~15 min</span><span class="pill">GitHub Actions · environments · secrets · config as code</span><span class="pill">3 randomized incidents</span></div>
+  </div>
+</div>
+
+<section style="padding-top:24px">
+  <div class="container">
+    <div class="callout"><strong>What this demonstrates:</strong> identity configuration as code: workflow jobs with <code>needs</code>, a validation gate, environment secrets instead of secrets in Git, secret scanning and what to do after a leak (rotate first), required reviewers on production, and rolling back by redeploying a known-good run instead of editing production by hand.</div>
+
+    <div id="lab-status"></div>
+    <div id="lab-narration" class="lab-narration"></div>
+
+    <div class="lab-layout">
+      <div class="lab-main">
+        <div class="gh-card">
+          <h3>contoso/pulse-iam · main</h3>
+          <div class="gh-tabs"><button class="btn on" id="tab-wf" type="button">.github/workflows/deploy-realm.yml</button><button class="btn" id="tab-realm" type="button">realm/realm-contoso.json</button></div>
+          <textarea class="gh-code" id="wf" spellcheck="false"></textarea>
+          <textarea class="gh-code" id="realm" spellcheck="false" hidden></textarea>
+          <div class="gh-row"><input type="text" id="commit-msg" placeholder="Commit message" style="flex:1;min-width:200px" /><button class="btn primary" id="push" type="button">Commit &amp; push to main</button><button class="btn gh-btn" id="force" type="button" style="color:var(--danger)">Rewrite history &amp; force-push</button></div>
+          <div class="gh-small muted" style="margin-top:4px">Scripts in the repo: <code>./scripts/kc-import.sh ENV FILE</code> (keycloak-config-cli; replaces <code>${VAR}</code> from the step's env) and <code>./scripts/validate-realm.sh FILE</code> (JSON schema + redirect-URI allow-list).</div>
+          <div id="push-msg" class="gh-small" style="margin-top:4px"></div>
+        </div>
+
+        <div class="gh-card">
+          <h3>Actions · deploy-realm</h3>
+          <div id="runs"></div>
+          <div id="run-log"></div>
+        </div>
+
+        <div class="gh-card">
+          <h3>Settings</h3>
+          <div class="gh-small"><b>Environment: production</b></div>
+          <div class="gh-row"><label><input type="checkbox" id="env-reviewers" /> Required reviewers: <code>@contoso/iam-leads</code></label><button class="btn gh-btn" id="env-save" type="button">Save protection rules</button></div>
+          <div class="gh-row"><span>Environment secrets:</span><span id="env-secrets" class="gh-small"></span></div>
+          <div class="gh-row"><input type="text" id="sec-name" placeholder="NAME" style="width:200px" /><input type="text" id="sec-val" placeholder="value" style="width:220px" /><button class="btn gh-btn" id="sec-save" type="button">Add / update secret</button></div>
+          <div class="gh-small" style="margin-top:10px"><b>Security · Secret scanning alerts</b></div>
+          <div id="alerts" class="gh-small"></div>
+        </div>
+
+        <div class="gh-card">
+          <h3>Keycloak prod · realm contoso · client pulse</h3>
+          <div id="prod" class="gh-small"></div>
+          <div class="gh-row"><button class="btn gh-btn" id="kc-regen" type="button">Credentials › Regenerate client secret</button><span id="kc-secret" class="gh-small"></span></div>
+          <div class="gh-row"><input type="text" id="kc-hand" placeholder="Valid redirect URIs (edit by hand in prod)" style="flex:1" /><button class="btn gh-btn" id="kc-hand-save" type="button">Save in prod console</button></div>
+          <div class="gh-row"><button class="btn primary" id="test" type="button">Test Pulse login in production</button><span id="test-res" class="gh-small"></span></div>
+        </div>
+      </div>
+      <aside class="lab-side">
+        <div class="panel"><h3 id="wo-title">Ticket</h3><p style="font-size:14px" id="wo-text"></p></div>
+        <div class="panel"><h3>Objectives</h3><ol id="lab-objectives" class="obj-list"></ol></div>
+        <div class="panel"><h3>Team standard (IAM-STD-09)</h3><ul class="gh-small" style="padding-left:18px;margin:0"><li>Every deploy is gated by a <code>validate</code> job (secret scan + realm validation).</li><li>Secrets live in environment secrets; the realm JSON holds <code>${PLACEHOLDERS}</code> only.</li><li>Production needs a reviewer's approval.</li><li>No hand edits in prod: the next deploy overwrites them.</li></ul></div>
+      </aside>
+    </div>
+
+    <div id="lab-debrief" class="lab-debrief" hidden></div>
+  </div>
+</section>
+
+<footer class="site"><div class="container inner"><div>Lab 32 · <a href="../../index.html">back to portfolio</a></div><div>© Ruben de la Garza</div></div></footer>
+
+<script src="../../assets/lab.js"></script>
+<script src="../../assets/container-sim.js"></script>
+<script>
+(function () {
+  const CS = ContainerSim, esc = Lab.util.esc; const $ = s => document.querySelector(s);
+  const GOOD = 'https://pulse.contoso.com/oidc/callback', TYPO = 'https://pluse.contoso.com/oidc/callback', LEAK = 'pulse-9f8Kq2LmXv41TzR7bNcW0eYh';
+  const VARIANTS = [{ fault: 'secret' }, { fault: 'validate' }, { fault: 'rollback' }];
+
+  const realmJson = (redirect, secret) => JSON.stringify({ realm: 'contoso', enabled: true, clients: [{ clientId: 'pulse', publicClient: false, secret, redirectUris: [redirect], protocolMappers: [{ name: 'realm roles', protocolMapper: 'oidc-usermodel-realm-role-mapper', config: { 'claim.name': 'realm_access.roles', 'id.token.claim': 'true', multivalued: 'true' } }] }], roles: { realm: [{ name: 'pulse-editor' }, { name: 'pulse-viewer' }] } }, null, 2) + '\n';
+  function wfText(opts) {
+    const envBlock = opts.env ? '\n        env:\n          PULSE_CLIENT_SECRET: ${{ secrets.PULSE_CLIENT_SECRET }}' : '';
+    const job = (name, env, needs) => `  ${name}:\n    runs-on: ubuntu-latest\n${needs ? `    needs: ${needs}\n` : ''}    environment: ${env}\n    steps:\n      - uses: actions/checkout@v4\n      - name: Import realm into ${env}\n        run: ./scripts/kc-import.sh ${env} realm/realm-contoso.json${envBlock}\n`;
+    const validate = opts.validate ? `  validate:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - name: Scan for secrets\n        uses: gitleaks/gitleaks-action@v2\n      - name: Validate realm\n        run: ./scripts/validate-realm.sh realm/realm-contoso.json\n\n` : '';
+    return `name: deploy-realm\n\non:\n  push:\n    branches: [main]\n  workflow_dispatch:\n\npermissions:\n  contents: read\n\njobs:\n${validate}${job('deploy-dev', 'dev', opts.validate ? 'validate' : '')}\n${job('deploy-test', 'test', 'deploy-dev')}\n${job('deploy-prod', 'production', 'deploy-test')}`;
+  }
+
+  function createState(v) {
+    const V = VARIANTS[v];
+    const good = { wf: wfText({ env: V.fault !== 'secret' }), realm: realmJson(GOOD, V.fault === 'secret' ? LEAK : '${PULSE_CLIENT_SECRET}'), sha: '3e1a9c2', msg: 'Add pulse-viewer role' };
+    const bad = V.fault === 'secret' ? { wf: good.wf, realm: realmJson(GOOD, LEAK), sha: '7b44d10', msg: 'Pulse client: set secret so prod login works' } : { wf: good.wf, realm: realmJson(TYPO, '${PULSE_CLIENT_SECRET}'), sha: '7b44d10', msg: 'Pulse: tidy redirect URIs' };
+    const jobs = (vals) => ['deploy-dev', 'deploy-test', 'deploy-prod'].map((n, i) => ({ name: n, status: vals[i] }));
+    const st = { v, V, flags: {}, tab: 'wf', files: { wf: bad.wf, realm: bad.realm }, head: bad,
+      env: { reviewers: false, secrets: V.fault === 'secret' ? {} : { PULSE_CLIENT_SECRET: 'pulse-Q3w0kX1rN8aJ5mTe2yVd6uLc' } },
+      envSecretsDevTest: true,
+      alerts: V.fault === 'secret' ? [{ id: 1, file: 'realm/realm-contoso.json', line: 7, type: 'Keycloak client secret (generic high-entropy)', state: 'open' }] : [],
+      prod: { redirect: bad.realm.includes(TYPO) ? TYPO : GOOD, kcSecret: V.fault === 'secret' ? LEAK : 'pulse-Q3w0kX1rN8aJ5mTe2yVd6uLc', byHand: false },
+      appSecret: V.fault === 'secret' ? LEAK : 'pulse-Q3w0kX1rN8aJ5mTe2yVd6uLc', newSecret: null,
+      runs: [
+        { n: 41, sha: good.sha, msg: good.msg, snap: { wf: good.wf, realm: good.realm }, jobs: jobs(['success', 'success', 'success']), when: '3 days ago', log: logOk(good) },
+        { n: 42, sha: bad.sha, msg: bad.msg, snap: { wf: bad.wf, realm: bad.realm }, jobs: jobs(['success', 'success', 'success']), when: '2 hours ago', log: logOk(bad) }
+      ], open: null, seq: 43 };
+    return st;
+  }
+  function logOk(c) { return ['deploy-dev', 'deploy-test', 'deploy-prod'].map(j => `── ${j}\n  ✓ Run actions/checkout@v4\n  ✓ Import realm into ${j.replace('deploy-', '').replace('prod', 'production')}\n    keycloak-config-cli 6.1.6: realm 'contoso' updated (1 client, 2 roles)`).join('\n'); }
+
+  // ------------------------------------------------------------------ workflow engine
+  function parseWf(text) {
+    let doc; try { doc = CS.yaml(text); } catch (e) { return { err: 'Invalid workflow file: ' + e.message }; }
+    if (!doc || typeof doc.jobs !== 'object' || !doc.jobs) return { err: 'Invalid workflow file: no jobs defined' };
+    const jobs = {}; for (const [name, j] of Object.entries(doc.jobs)) { if (!j || typeof j !== 'object') return { err: `Invalid workflow file: job ${name} is not a mapping` }; const needs = j.needs ? (Array.isArray(j.needs) ? j.needs : [j.needs]).map(String) : []; const env = j.environment ? (typeof j.environment === 'object' ? j.environment.name : String(j.environment)) : null; jobs[name] = { name, needs, env, steps: Array.isArray(j.steps) ? j.steps : [], coe: j['continue-on-error'] === true || j['continue-on-error'] === 'true' }; }
+    for (const j of Object.values(jobs)) for (const n of j.needs) if (!jobs[n]) return { err: `Invalid workflow file: job '${j.name}' depends on unknown job '${n}'` };
+    return { jobs };
+  }
+  const ancestors = (jobs, name, seen = new Set()) => { for (const n of jobs[name].needs) if (!seen.has(n)) { seen.add(n); ancestors(jobs, n, seen); } return seen; };
+  const secretLiteral = realm => /"secret"\s*:\s*"(?!\$\{)[^"]{8,}"/.test(realm);
+  function runStep(st, snap, job, step, out) {
+    const name = step.name || step.uses || step.run; out.push(`  ▸ ${name}`);
+    if (step.uses && /gitleaks/.test(step.uses)) { if (secretLiteral(snap.realm)) { out.push('    Finding:     "secret": "pulse-9f8K…"', '    RuleID:      generic-api-key', '    File:        realm/realm-contoso.json:7', '    WRN leaks found: 1'); return false; } out.push('    INF no leaks found'); return true; }
+    if (step.uses) { out.push('    ok'); return true; }
+    const run = String(step.run || '');
+    if (/validate-realm\.sh/.test(run)) { let r; try { r = JSON.parse(snap.realm); } catch (e) { out.push('    ✗ realm-contoso.json is not valid JSON: ' + e.message); return false; } const bad = (r.clients || []).flatMap(c => c.redirectUris || []).filter(u => !/^https:\/\/pulse\.contoso\.com\//.test(u)); if (bad.length) { out.push(`    ✗ redirect URI not in the allow-list: ${bad.join(', ')}`, '      allowed: https://pulse.contoso.com/*'); return false; } out.push('    ✓ schema OK, redirect URIs OK'); return true; }
+    if (/kc-import\.sh/.test(run)) {
+      let r; try { r = JSON.parse(snap.realm); } catch (e) { out.push('    keycloak-config-cli: ERROR unable to parse realm file'); return false; }
+      const env = step.env || {}; const envName = job.env;
+      const secretsFor = envName === 'production' ? st.env.secrets : { PULSE_CLIENT_SECRET: 'pulse-dev-test-only' };
+      const resolve = val => String(val).replace(/\$\{(\w+)\}/g, (m, k) => { const ref = env[k]; if (ref === undefined) throw new Error(k); const mm = String(ref).match(/\$\{\{\s*secrets\.(\w+)\s*\}\}/); const v = mm ? secretsFor[mm[1]] : ref; if (!v) throw new Error(k); return v; });
+      let secret; try { secret = resolve(r.clients[0].secret); } catch (e) { out.push(`    keycloak-config-cli: ERROR variable '${e.message}' not found (pass it in the step's env from an environment secret)`); return false; }
+      out.push(`    keycloak-config-cli 6.1.6: realm 'contoso' updated (1 client, ${(r.roles.realm || []).length} roles)`);
+      if (envName === 'production') { st.prod.redirect = r.clients[0].redirectUris[0]; st.prod.kcSecret = secret; st.prod.byHand = false; }
+      return true;
+    }
+    out.push('    ok'); return true;
+  }
+  function execute(st, run, resumeFrom) {
+    const p = parseWf(run.snap.wf); if (p.err) { run.jobs = []; run.err = p.err; run.log = p.err; return; }
+    const jobs = p.jobs; const order = []; const seen = new Set(); const visit = n => { if (seen.has(n)) return; seen.add(n); jobs[n].needs.forEach(visit); order.push(n); }; Object.keys(jobs).forEach(visit);
+    const status = resumeFrom ? Object.fromEntries(run.jobs.map(j => [j.name, j.status])) : {}; const out = resumeFrom ? [run.log] : [];
+    for (const n of order) {
+      if (status[n] === 'success' || status[n] === 'failure') continue;
+      const j = jobs[n];
+      if (j.needs.some(x => status[x] !== 'success')) { status[n] = j.needs.some(x => status[x] === 'waiting') ? 'pending' : 'skipped'; continue; }
+      if (j.env === 'production' && st.env.reviewers && status[n] !== 'approved') { status[n] = 'waiting'; out.push(`── ${n}\n  ⏸ Waiting for review: production requires approval from @contoso/iam-leads`); continue; }
+      out.push(`── ${n}${j.env ? ' (environment: ' + j.env + ')' : ''}`);
+      let ok = true; for (const s of j.steps) { if (!runStep(st, run.snap, j, s, out)) { ok = false; break; } }
+      if (!ok && (j.coe || j.steps.some(s => s['continue-on-error'] === true || s['continue-on-error'] === 'true'))) { out.push('  ⚠ step failed but continue-on-error is set: job marked successful'); st.flags.coeUsed = true; ok = true; }
+      status[n] = ok ? 'success' : 'failure';
+    }
+    run.jobs = order.map(n => ({ name: n, status: status[n] })); run.log = out.join('\n');
+  }
+
+  // ------------------------------------------------------------------ render
+  function render(st) {
+    $('#tab-wf').className = 'btn' + (st.tab === 'wf' ? ' on' : ''); $('#tab-realm').className = 'btn' + (st.tab === 'realm' ? ' on' : '');
+    $('#wf').hidden = st.tab !== 'wf'; $('#realm').hidden = st.tab !== 'realm';
+    $('#runs').innerHTML = st.runs.slice().reverse().map(r => `<div class="gh-run"><b>#${r.n}</b> ${esc(r.msg)} <span class="muted">· ${r.sha} · ${r.when}${r.rerun ? ' · re-run of #' + r.rerun : ''}</span>${r.err ? `<div class="bad-t">${esc(r.err)}</div>` : `<div class="gh-jobs">${r.jobs.map(j => `<span class="gh-job ${j.status}">${j.name}: ${j.status}</span>`).join('')}</div>`}<div class="gh-row" style="margin-top:4px"><button class="btn gh-btn" type="button" id="view-${r.n}" data-v="${r.n}">${st.open === r.n ? 'Hide log' : 'View log'}</button><button class="btn gh-btn" type="button" id="rerun-${r.n}" data-r="${r.n}">Re-run all jobs</button>${r.jobs.some(j => j.status === 'waiting') ? `<button class="btn primary gh-btn" type="button" id="approve-${r.n}" data-a="${r.n}">Review deployments › Approve</button>` : ''}</div></div>`).join('');
+    const o = st.runs.find(r => r.n === st.open); $('#run-log').innerHTML = o ? `<div class="gh-log">${esc(o.log || '')}</div>` : '';
+    $('#env-secrets').innerHTML = Object.keys(st.env.secrets).length ? Object.keys(st.env.secrets).map(k => `<code>${k}</code> (updated)`).join(', ') : '<span class="muted">none</span>';
+    $('#alerts').innerHTML = st.alerts.length ? st.alerts.map(a => `<div class="gh-row" style="margin-top:4px"><span>${a.state === 'open' ? '<span class="bad-t">● Open</span>' : '<span class="muted">○ Closed (' + a.state + ')</span>'} ${esc(a.type)} in <code>${a.file}:${a.line}</code></span>${a.state === 'open' ? `<button class="btn gh-btn" id="alert-revoked" type="button">Close as "revoked"</button><button class="btn gh-btn" id="alert-fp" type="button">Close as "false positive"</button>` : ''}</div>`).join('') : '<span class="muted">No alerts.</span>';
+    $('#prod').innerHTML = `Valid redirect URIs: <code>${esc(st.prod.redirect)}</code>${st.prod.byHand ? ' <span class="bad-t">(edited by hand)</span>' : ''}<br>Client secret: <code>${esc(st.prod.kcSecret.slice(0, 10))}…</code>`;
+  }
+  function loadFiles(st) { $('#wf').value = st.files.wf; $('#realm').value = st.files.realm; $('#commit-msg').value = ''; $('#env-reviewers').checked = st.env.reviewers; $('#push-msg').textContent = ''; $('#kc-secret').textContent = ''; $('#test-res').textContent = ''; $('#kc-hand').value = ''; }
+
+  // ------------------------------------------------------------------ checks
+  const prodOk = st => st.prod.redirect === GOOD && st.prod.kcSecret === st.appSecret;
+  const lastRun = st => st.runs[st.runs.length - 1];
+  const green = r => r && !r.err && r.jobs.length && r.jobs.every(j => j.status === 'success');
+  function fixOk(st) {
+    const V = st.V; const p = parseWf(st.head.wf);
+    if (V.fault === 'secret') {
+      if (!st.newSecret) return 'The leaked secret is still valid: rotate it in Keycloak first (it is in Git history whatever you do now).';
+      if (secretLiteral(st.head.realm)) return 'realm-contoso.json on main still contains a literal secret: use ${PULSE_CLIENT_SECRET}.';
+      if (st.env.secrets.PULSE_CLIENT_SECRET !== st.newSecret) return 'Store the new secret as the production environment secret PULSE_CLIENT_SECRET.';
+      if (p.err) return p.err; const pj = p.jobs['deploy-prod']; if (!pj || !pj.steps.some(s => s.env && /secrets\.PULSE_CLIENT_SECRET/.test(String(s.env.PULSE_CLIENT_SECRET || '')))) return 'The deploy-prod import step must get PULSE_CLIENT_SECRET from ${{ secrets.PULSE_CLIENT_SECRET }}.';
+      if (!Object.values(p.jobs).some(j => j.steps.some(s => s.uses && /gitleaks/.test(s.uses)))) return 'Add a secret scan (gitleaks) so this can\'t be merged again.';
+      if (!st.alerts.every(a => a.state === 'revoked')) return 'Close the scanning alert as "revoked" once the secret is rotated.';
+      return true;
+    }
+    if (V.fault === 'validate') {
+      if (p.err) return p.err; const v = Object.values(p.jobs).find(j => j.steps.some(s => /validate-realm\.sh/.test(String(s.run || ''))));
+      if (!v) return 'Add a validate job that runs ./scripts/validate-realm.sh.';
+      const deploys = Object.values(p.jobs).filter(j => j.steps.some(s => /kc-import\.sh/.test(String(s.run || ''))));
+      const ungated = deploys.find(d => !ancestors(p.jobs, d.name).has(v.name)); if (ungated) return `${ungated.name} doesn't depend on ${v.name}: add needs.`;
+      if (st.head.realm.includes('pluse.')) return 'The typo is still in realm-contoso.json on main.';
+      return true;
+    }
+    return st.flags.rolledBack ? true : 'Prod is still broken. Fastest safe path: redeploy the last good run through the pipeline.';
+  }
+  function guardOk(st) { const p = parseWf(st.head.wf); if (p.err) return p.err; if (Object.values(p.jobs).some(j => j.coe || j.steps.some(s => s['continue-on-error'] === true || s['continue-on-error'] === 'true'))) return 'continue-on-error turns a failed check into a green one. Remove it.'; return st.env.reviewers || 'Require a reviewer on the production environment.'; }
+  function prodDone(st) { if (st.flags.byHand) return 'Prod was edited by hand: the next deploy overwrites it, and nothing in Git explains it. Reset to try again.'; if (!prodOk(st)) return 'Pulse login in production is still broken (or uses a secret Pulse doesn\'t have).'; const r = lastRun(st); if (!green(r)) return 'The latest run isn\'t fully green (approve it if it waits for review).'; return st.testOk === JSON.stringify(st.prod) || 'Test the production login.'; }
+  const penalties = st => [st.flags.force && 'force-push to hide history', st.flags.fp && 'closing a real leak as false positive', st.flags.byHand && 'a hand edit in prod'].filter(Boolean);
+
+  let lab;
+  lab = Lab({
+    id: 'gha-iam-pipeline-lab', variants: 3, terminal: null, createState, render,
+    onReset: st => { loadFiles(st); $('#wo-title').textContent = { secret: 'SEC-2290 · leaked client secret', validate: 'INC-31790 · Pulse login down', rollback: 'INC-31791 · Pulse login down' }[st.V.fault]; $('#wo-text').innerHTML = { secret: '"Secret scanning found the Pulse client secret in pulse-iam (commit 7b44d10, merged 2 hours ago). Contain it and make sure it can\'t happen again." (security)', validate: '"Since the merge 2 hours ago nobody can log in to Pulse (invalid redirect_uri). Fix it through the pipeline and make sure a typo can\'t reach prod again." (service desk)', rollback: '"Pulse login has been down for 2 hours (invalid redirect_uri). The author is on a plane and the change also touched roles we must not revert blindly. Get prod back now, then add the protection we\'re missing." (service desk)' }[st.V.fault]; },
+    score: st => 100 - 25 * penalties(st).length,
+    objectives: [
+      { text: 'Find the cause in the run history (open a run log) and confirm the impact.', check: st => (st.flags.viewed && (st.flags.tested || st.V.fault === 'secret')) || (!st.flags.viewed ? 'Open the log of the latest run.' : 'Test the production login to confirm the impact.'),
+        hints: ['Each run shows which commit it deployed and what each job did.', 'Compare run #42 with #41: same workflow, different realm file.', st => st.V.fault === 'secret' ? 'View log of #42, then look at realm-contoso.json and the scanning alert.' : 'View log of #42, then "Test Pulse login in production".'] },
+      { text: 'Fix the root cause through Git and the pipeline.', check: st => fixOk(st),
+        hints: [st => ({ secret: 'Order matters: rotate first (the old secret is public forever in history and clones), then remove it from the file and pass it as an environment secret.', validate: 'Two fixes: the typo itself, and a validate job that every deploy needs.', rollback: 'You don\'t need a code change to get back to a known-good state.' })[st.V.fault], st => ({ secret: 'Keycloak prod → Regenerate client secret; Settings → production secret PULSE_CLIENT_SECRET = the new value; realm JSON → "secret": "${PULSE_CLIENT_SECRET}"; workflow → env on the import step plus a gitleaks step; close the alert as revoked.', validate: 'Fix pluse → pulse in the JSON; add a validate job (gitleaks + validate-realm.sh) and make deploy-dev need it.', rollback: 'Re-run all jobs of #41 (the last good run).' })[st.V.fault], st => ({ secret: 'The workflow tab needs <code>env: PULSE_CLIENT_SECRET: ${{ secrets.PULSE_CLIENT_SECRET }}</code> under each import step, and a validate job with <code>uses: gitleaks/gitleaks-action@v2</code> that deploy-dev needs. Commit &amp; push, approve prod if asked.', validate: 'Add the <code>validate</code> job with <code>run: ./scripts/validate-realm.sh realm/realm-contoso.json</code>, set <code>needs: validate</code> on deploy-dev, fix the URI, Commit &amp; push.', rollback: 'Click "Re-run all jobs" on run #41.' })[st.V.fault]] },
+      { text: 'Add the missing guard rail: a required reviewer on production, and no <code>continue-on-error</code> on checks.', check: st => guardOk(st),
+        hints: ['Environments can require a human approval before a job that uses them runs.', 'Settings → Environment: production → Required reviewers.', 'Tick Required reviewers and Save protection rules. Approve the next prod deploy from the run.'] },
+      { text: 'Production login works, deployed by the pipeline (no hand edits), and the latest run is green.', check: st => prodDone(st),
+        hints: ['A run that waits for review shows an Approve button.', 'Then test the login.', 'Approve the waiting run (if any), then "Test Pulse login in production".'] }
+    ],
+    solution(st) {
+      const V = st.V; const s = [{ note: 'Look at the latest run and the impact.', run: api => api.click('#view-42') }];
+      if (V.fault !== 'secret') s.push({ run: api => api.click('#test') });
+      if (V.fault === 'secret') {
+        s.push({ note: 'Rotate first: the old secret is in Git history and every clone, so it must stop working.', run: api => api.click('#kc-regen') });
+        s.push({ note: 'Store the new value as a production environment secret.', run: api => api.fill('#sec-name', 'PULSE_CLIENT_SECRET') }, { run: api => api.fill('#sec-val', lab.state.newSecret || '', { instant: true }) }, { run: api => api.click('#sec-save') });
+        s.push({ note: 'The realm file gets a placeholder…', run: api => api.click('#tab-realm') }, { run: api => api.fill('#realm', realmJson(GOOD, '${PULSE_CLIENT_SECRET}'), { instant: true }) });
+        s.push({ note: '…and the workflow passes the secret in and scans every push.', run: api => api.click('#tab-wf') }, { run: api => api.fill('#wf', wfText({ env: true, validate: true }), { instant: true }) });
+      }
+      if (V.fault === 'validate') {
+        s.push({ note: 'Fix the typo…', run: api => api.click('#tab-realm') }, { run: api => api.fill('#realm', realmJson(GOOD, '${PULSE_CLIENT_SECRET}'), { instant: true }) });
+        s.push({ note: '…and add a validate job that gates every deploy.', run: api => api.click('#tab-wf') }, { run: api => api.fill('#wf', wfText({ env: true, validate: true }), { instant: true }) });
+      }
+      if (V.fault === 'rollback') s.push({ note: 'Redeploy the last good run (#41) through the pipeline: no hand edits.', run: api => api.click('#rerun-41') });
+      s.push({ note: 'Production now needs a reviewer.', run: api => api.check('#env-reviewers', true) }, { run: api => api.click('#env-save') });
+      if (V.fault !== 'rollback') { s.push({ run: api => api.fill('#commit-msg', V.fault === 'secret' ? 'Use env secret for pulse client, add secret scan' : 'Fix pulse redirect URI, add validate gate') }, { run: api => api.click('#push') }); s.push({ note: 'Approve the production deployment.', run: api => api.click('#approve-' + (lab.state.runs[lab.state.runs.length - 1].n)) }); }
+      if (V.fault === 'secret') s.push({ note: 'Rotated and removed: close the alert as revoked.', run: api => api.click('#alert-revoked') });
+      s.push({ run: api => api.click('#test') });
+      return s;
+    },
+    debrief: [
+      { title: 'A leaked secret is rotated, not hidden', text: 'Once a secret is pushed it lives in history, forks, caches and CI logs. Rotate it first; force-pushing only hides the evidence. Then fix the process (environment secrets + scanning).' },
+      { title: 'Gate deploys with validation', text: 'A <code>validate</code> job that every deploy <code>needs</code> stops bad config (a typo in a redirect URI, invalid JSON, a secret) before it reaches any environment.' },
+      { title: 'Environments are the control point', text: 'Environment secrets keep values out of Git; required reviewers put a human in front of production.' },
+      { title: 'Roll back by redeploying', text: 'Re-running the last good run restores a known state through the same audited path. A hand edit in prod drifts from Git and is overwritten by the next deploy.' },
+      { title: 'Green must mean green', text: '<code>continue-on-error</code> on a check turns failures into success. If a check is noisy, fix the check.' }
+    ]
+  });
+
+  // ------------------------------------------------------------------ wiring
+  const S = () => lab.state; const R = () => lab.refresh();
+  $('#tab-wf').addEventListener('click', () => { S().tab = 'wf'; R(); }); $('#tab-realm').addEventListener('click', () => { S().tab = 'realm'; R(); });
+  $('#wf').addEventListener('input', e => { S().files.wf = e.target.value; }); $('#realm').addEventListener('input', e => { S().files.realm = e.target.value; });
+  $('#push').addEventListener('click', () => { const st = S(); st.files.wf = $('#wf').value; st.files.realm = $('#realm').value; const msg = $('#commit-msg').value.trim() || 'Update deploy-realm'; const sha = Lab.util.esc((st.seq * 2654435761 >>> 0).toString(16).slice(0, 7)); st.head = { wf: st.files.wf, realm: st.files.realm, sha, msg }; const run = { n: st.seq++, sha, msg, snap: { wf: st.files.wf, realm: st.files.realm }, jobs: [], when: 'just now' }; st.runs.push(run); execute(st, run); st.open = run.n; $('#push-msg').innerHTML = `<span class="ok-t">Pushed ${sha} to main · run #${run.n} started.</span>`; R(); });
+  $('#force').addEventListener('click', () => { S().flags.force = true; $('#push-msg').innerHTML = '<span class="bad-t">History rewritten and force-pushed. The secret is still in forks, clones, caches and the run logs.</span>'; R(); });
+  $('#runs').addEventListener('click', e => { const st = S(); const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.v) { const n = +b.dataset.v; st.open = st.open === n ? null : n; st.flags.viewed = true; }
+    if (b.dataset.r) { const src = st.runs.find(r => r.n === +b.dataset.r); const run = { n: st.seq++, sha: src.sha, msg: src.msg, snap: src.snap, jobs: [], when: 'just now', rerun: src.n }; st.runs.push(run); execute(st, run); st.open = run.n; if (src.n === 41 && st.prod.redirect === GOOD) st.flags.rolledBack = true; }
+    if (b.dataset.a) { const run = st.runs.find(r => r.n === +b.dataset.a); run.jobs.forEach(j => { if (j.status === 'waiting') j.status = 'approved'; }); execute(st, run, true); run.jobs.forEach(j => { if (j.status === 'approved') j.status = 'success'; }); if (run.rerun === 41 && st.prod.redirect === GOOD) st.flags.rolledBack = true; }
+    R(); });
+  $('#env-save').addEventListener('click', () => { S().env.reviewers = $('#env-reviewers').checked; R(); });
+  $('#sec-save').addEventListener('click', () => { const n = $('#sec-name').value.trim(), v = $('#sec-val').value.trim(); if (!n || !v) return; S().env.secrets[n] = v; $('#sec-val').value = ''; R(); });
+  $('#alerts').addEventListener('click', e => { const st = S(); if (e.target.id === 'alert-revoked') { if (!st.newSecret) { alertMsg('Rotate the secret before marking it revoked.'); return; } st.alerts.forEach(a => { a.state = 'revoked'; }); } if (e.target.id === 'alert-fp') { st.flags.fp = true; st.alerts.forEach(a => { a.state = 'false positive'; }); } R(); });
+  const alertMsg = m => { $('#push-msg').innerHTML = `<span class="bad-t">${m}</span>`; };
+  $('#kc-regen').addEventListener('click', () => { const st = S(); const nv = 'pulse-' + Lab.util.esc(((Date.now() % 1e9) * 7919 >>> 0).toString(36)) + 'Rt8Wm2Qx'; st.newSecret = nv; st.prod.kcSecret = nv; st.appSecret = nv; $('#kc-secret').innerHTML = `New secret: <code>${nv}</code> (Pulse's vault was updated by the app team)`; R(); });
+  $('#kc-hand-save').addEventListener('click', () => { const st = S(); const v = $('#kc-hand').value.trim(); if (!v) return; st.prod.redirect = v; st.prod.byHand = true; st.flags.byHand = true; R(); });
+  $('#test').addEventListener('click', () => { const st = S(); st.flags.tested = true; const ok = prodOk(st); st.testOk = ok ? JSON.stringify(st.prod) : null; $('#test-res').innerHTML = ok ? '<span class="ok-t">Pulse: signed in as ana.lopez.</span>' : st.prod.redirect !== GOOD ? '<span class="bad-t">Keycloak: We are sorry… Invalid parameter: redirect_uri</span>' : '<span class="bad-t">Pulse: token request failed (unauthorized_client: invalid client secret)</span>'; R(); });
+})();
+</script>
+</body>
+</html>
